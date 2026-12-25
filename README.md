@@ -7,20 +7,18 @@ Not the best thing, but still something.
 
 Also if you don't trust this, you don't have to do it
 # How Install? What do I do with the code?
-1. Get [Windhawk](https://windhawk.net/)
-2. In Windhawk click on (Create a New Mod)
 
-
-3. Paste the code in from the Github
-4. Enable and click on compile
-5. Should work, enjoy!
-
-# Issues
-### Of course there will be issues so here:
-
-The modification might cause crashes
-
-The Icons of processes that don't have icons don't show up at all
+<ol>
+  <li>Get <a href="https://windhawk.net/">Windhawk</a></li>
+  <li>
+    In Windhawk click on (Create a New Mod)
+    <br>
+    <img width="49%" alt="image" src="https://github.com/user-attachments/assets/64ca5e7a-e261-4b01-add1-7d684a462714" />
+  </li>
+  <li>Paste the code in from GitHub</li>
+  <li>Enable and click on compile</li>
+  <li>Should work, enjoy!</li>
+</ol>
 
 # How it looks:
 
