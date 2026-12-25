@@ -2,7 +2,7 @@
 // @id           taskmgr-dark-mode-native
 // @name         Task Manager Native Dark Mode Fix
 // @description  Dark theme for classic Task Manager, with highlighted tabs, white process chevrons, and optional dark performance charts.
-// @version      1.13.0
+// @version      1.14.0
 // @author       Me
 // @include      taskmgr.exe
 // @architecture x86-64
@@ -405,6 +405,8 @@ BOOL WINAPI DeleteDC_Hook(HDC hdc) {
     return result;
 }
 
+constexpr COLORREF kTooltipBackground = RGB(43, 43, 43);
+
 COLORREF WINAPI GetSysColor_Hook(int nIndex) {
     if (g_iconDrawingDepth) return real_GetSysColor(nIndex);
     switch (nIndex) {
@@ -418,6 +420,7 @@ COLORREF WINAPI GetSysColor_Hook(int nIndex) {
         case COLOR_BTNHIGHLIGHT:                       return RGB(55, 55, 55);
         case COLOR_3DDKSHADOW:                          return RGB(20, 20, 20);
         case COLOR_GRAYTEXT:                           return RGB(160, 160, 160);
+        case COLOR_INFOBK:                             return kTooltipBackground;
     }
     return real_GetSysColor ? real_GetSysColor(nIndex) : GetSysColor(nIndex);
 }
@@ -434,6 +437,10 @@ HBRUSH WINAPI GetSysColorBrush_Hook(int nIndex) {
         }
         case COLOR_BTNHIGHLIGHT: {
             static HBRUSH brush = real_CreateSolidBrush(RGB(55, 55, 55));
+            return brush ? brush : real_GetSysColorBrush(nIndex);
+        }
+        case COLOR_INFOBK: {
+            static HBRUSH brush = real_CreateSolidBrush(kTooltipBackground);
             return brush ? brush : real_GetSysColorBrush(nIndex);
         }
         case COLOR_3DDKSHADOW: {
@@ -944,11 +951,29 @@ bool DarkenLightArea(HDC dc, const RECT *rect, COLORREF color) {
     return pixel != CLR_INVALID && IsNearWhite(pixel) && FillSolidRect(dc, rect, color);
 }
 
-bool IsTreeTheme(HTHEME theme, LPCWSTR tracked) {
-    if (IsThemeClass(tracked, L"TreeView")) return true;
+bool IsThemeOf(HTHEME theme, LPCWSTR tracked, LPCWSTR expected) {
+    if (IsThemeClass(tracked, expected)) return true;
     WCHAR name[128] = {};
     return theme && g_GetThemeClass && SUCCEEDED(g_GetThemeClass(theme, name, 128)) &&
-           IsThemeClass(name, L"TreeView");
+           IsThemeClass(name, expected);
+}
+
+bool IsTooltipWindow(HWND hwnd) {
+    WCHAR name[32] = {};
+    return hwnd && GetClassNameW(hwnd, name, 32) && _wcsicmp(name, TOOLTIPS_CLASSW) == 0;
+}
+
+// The box of a tip. Its text is already made light by the text hooks.
+bool DrawDarkTooltip(HTHEME theme, LPCWSTR cls, HDC dc, int part, const RECT *rect) {
+    if (part != TTP_STANDARD && part != TTP_STANDARDTITLE) return false;
+    bool known = cls && *cls;  // Ask uxtheme only about themes opened before the mod was loaded.
+    if (!(known ? IsThemeClass(cls, L"Tooltip") : IsThemeOf(theme, cls, L"Tooltip")) &&
+        !IsTooltipWindow(GetWindowFromDCExtended(dc))) return false;
+    if (!FillSolidRect(dc, rect, RGB(100, 100, 100))) return false;
+    RECT inner = *rect;
+    InflateRect(&inner, -1, -1);
+    if (inner.right > inner.left && inner.bottom > inner.top) FillSolidRect(dc, &inner, kTooltipBackground);
+    return true;
 }
 
 // What happened while one DirectUI element was painting itself.
@@ -977,7 +1002,7 @@ bool DrawDarkTreeItem(HDC dc, int state, const RECT *rect) {
 // Rows and chevrons for both theme drawing functions.
 bool DrawDarkTreePart(HTHEME theme, LPCWSTR cls, HDC dc, int part, int state, const RECT *rect) {
     if (part != TVP_TREEITEM && part != TVP_GLYPH && part != TVP_HOTGLYPH) return false;
-    if (!IsTreeTheme(theme, cls)) return false;
+    if (!IsThemeOf(theme, cls, L"TreeView")) return false;
     if (part == TVP_TREEITEM) return DrawDarkTreeItem(dc, state, rect);
     int direction = ExpansionGlyphDirection(L"TreeView", part, state);
     // DuiPaintChevron draws it as soon as this element is done painting.
@@ -1025,6 +1050,7 @@ HRESULT WINAPI DrawThemeBackgroundEx_Hook(HTHEME theme, HDC dc, int part, int st
         if (tab || direction || tree) {
             const RECT *clipRect = options && (options->dwFlags & DTBG_CLIPRECT) ? &options->rcClip : nullptr;
             ThemeClipScope clip(dc, clipRect);
+            if (clip.Ready(clipRect) && !tab && DrawDarkTooltip(theme, cls, dc, part, rect)) return S_OK;
             if (clip.Ready(clipRect) && tree && !tab && DrawDarkTreePart(theme, cls, dc, part, state, rect)) return S_OK;
             if (clip.Ready(clipRect) && (tab || direction) &&
                 (tab ? DrawDarkTab(dc, part, state, rect) : DrawExpansionChevron(dc, rect, direction))) return S_OK;
@@ -1044,6 +1070,7 @@ HRESULT WINAPI DrawThemeBackground_Hook(HTHEME hTheme, HDC hdc, int iPartId, int
     if (!clip.Ready(pClipRect)) return real_DrawThemeBackground(hTheme, hdc, iPartId, iStateId, pRect, pClipRect);
 
     LPCWSTR cls = hTheme ? GetThemeClassName(hTheme) : NULL;
+    if (DrawDarkTooltip(hTheme, cls, hdc, iPartId, pRect)) return S_OK;
     if (DrawDarkTreePart(hTheme, cls, hdc, iPartId, iStateId, pRect)) return S_OK;
 
     int direction = ExpansionGlyphDirection(cls, iPartId, iStateId);
@@ -1321,6 +1348,14 @@ COLORREF EnsureReadableText(HDC hdc) {
     if (hwnd) {
         GetClassNameW(hwnd, name, 64);
         if (wcscmp(name, L"NativeHWNDHost") == 0) return CLR_INVALID;
+        if (_wcsicmp(name, TOOLTIPS_CLASSW) == 0) {
+            // Never light text on a tip whose box stayed light for some reason.
+            RECT box;
+            if (GetClipBox(hdc, &box) > NULLREGION) {
+                COLORREF pixel = GetPixel(hdc, box.left + 3, box.top + 3);
+                if (pixel != CLR_INVALID && IsNearWhite(pixel)) return CLR_INVALID;
+            }
+        }
     }
     if (!darkText && wcscmp(name, L"SysListView32") != 0 && wcscmp(name, L"DirectUIHWND") != 0) {
         return CLR_INVALID;
@@ -1999,7 +2034,7 @@ void WriteHangReport(const char *reason, DWORD windowThread, ULONGLONG uptime) {
     g_report.file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     if (g_report.file == INVALID_HANDLE_VALUE) return;
     g_report.moduleCount = 0;
-    ReportLine("Task Manager dark mode 1.13.0\r\nReason: %s\r\nRunning for: %llu ms\r\n", reason, uptime);
+    ReportLine("Task Manager dark mode 1.14.0\r\nReason: %s\r\nRunning for: %llu ms\r\n", reason, uptime);
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snapshot != INVALID_HANDLE_VALUE) {
         THREADENTRY32 entry = {};
