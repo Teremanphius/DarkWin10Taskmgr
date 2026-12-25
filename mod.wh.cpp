@@ -2,11 +2,11 @@
 // @id           taskmgr-dark-mode-native
 // @name         Task Manager Native Dark Mode Fix
 // @description  Dark theme for classic Task Manager, with highlighted tabs, white process chevrons, and optional dark performance charts.
-// @version      1.9.23
+// @version      1.13.0
 // @author       Me
 // @include      taskmgr.exe
 // @architecture x86-64
-// @compilerOptions -luxtheme -lgdi32 -luser32 -lcomctl32 -ldwmapi -lmsimg32 -lole32 -lcrypt32
+// @compilerOptions -luxtheme -lgdi32 -luser32 -lcomctl32 -ldwmapi -lmsimg32
 // ==/WindhawkMod==
 
 // ==WindhawkModSettings==
@@ -18,6 +18,9 @@
 - monochromeGraphs: false
   $name: Use monochrome graph traces
   $description: When graph recoloring is enabled, use white traces on black instead of each resource's color on charcoal.
+- hangReports: true
+  $name: Save a report if Task Manager freezes
+  $description: Writes a small text file named TaskMgr-hang to your Temp folder, listing which Windows functions Task Manager was waiting in. It stays on your PC.
 */
 // ==/WindhawkModSettings==
 
@@ -31,9 +34,9 @@
 #include <vector>
 #include <atomic>
 #include <algorithm>
-#include <string>
-#include <objbase.h>
-#include <wincrypt.h>
+#include <tlhelp32.h>
+#include <psapi.h>
+#include <stdio.h>
 
 typedef void (WINAPI *pfnSetPreferredAppMode)(int mode);
 typedef BOOL (WINAPI *pfnAllowDarkModeForWindow)(HWND hwnd, BOOL bAllow);
@@ -69,6 +72,16 @@ bool PreserveBitmapColors(HDC hdc) {
            bitmap.bmPlanes == 1 && bitmap.bmBitsPixel == 1;
 }
 
+// These locks only guard small lookup tables, so never wait on them forever: a thread that is
+// ended while holding one would otherwise freeze the window for good.
+bool TryLock(SRWLOCK *lock, bool shared = false) {
+    for (int i = 0; i < 500; ++i) {
+        if (shared ? TryAcquireSRWLockShared(lock) : TryAcquireSRWLockExclusive(lock)) return true;
+        if (i < 50) YieldProcessor(); else SwitchToThread();
+    }
+    return false;
+}
+
 struct ThemeTracking {
     HTHEME hTheme;
     WCHAR szClass[64];
@@ -80,7 +93,7 @@ SRWLOCK g_ThemeLock = SRWLOCK_INIT;
 
 void RegisterTheme(HTHEME theme, LPCWSTR name) {
     if (!theme || !name) return;
-    AcquireSRWLockExclusive(&g_ThemeLock);
+    if (!TryLock(&g_ThemeLock)) return;
     for (int i = 0; i < g_ThemeLogCount; ++i) {
         if (g_ThemeLog[i].hTheme == theme) {
             ++g_ThemeLog[i].references;
@@ -99,7 +112,7 @@ void RegisterTheme(HTHEME theme, LPCWSTR name) {
 }
 
 void UnregisterTheme(HTHEME theme) {
-    AcquireSRWLockExclusive(&g_ThemeLock);
+    if (!TryLock(&g_ThemeLock)) return;
     for (int i = 0; i < g_ThemeLogCount; ++i) {
         if (g_ThemeLog[i].hTheme == theme) {
             if (--g_ThemeLog[i].references == 0) g_ThemeLog[i] = g_ThemeLog[--g_ThemeLogCount];
@@ -112,7 +125,7 @@ void UnregisterTheme(HTHEME theme) {
 LPCWSTR GetThemeClassName(HTHEME theme) {
     thread_local WCHAR name[64];
     name[0] = L'\0';
-    AcquireSRWLockShared(&g_ThemeLock);
+    if (!TryLock(&g_ThemeLock, true)) return name;
     for (int i = 0; i < g_ThemeLogCount; ++i) {
         if (g_ThemeLog[i].hTheme == theme) {
             memcpy(name, g_ThemeLog[i].szClass, sizeof(name));
@@ -122,6 +135,11 @@ LPCWSTR GetThemeClassName(HTHEME theme) {
     ReleaseSRWLockShared(&g_ThemeLock);
     return name;
 }
+
+// Private uxtheme export (ordinal 74): the class of any theme handle, including handles
+// that were opened before the mod was loaded and therefore are not in g_ThemeLog.
+using GetThemeClass_t = HRESULT (WINAPI *)(HTHEME, LPWSTR, int);
+GetThemeClass_t g_GetThemeClass;
 
 using CloseThemeData_t = HRESULT (WINAPI *)(HTHEME);
 CloseThemeData_t real_CloseThemeData;
@@ -141,7 +159,7 @@ SRWLOCK g_DCLock = SRWLOCK_INIT;
 
 void RegisterDC(HDC dc, HWND hwnd) {
     if (!dc || !hwnd) return;
-    AcquireSRWLockExclusive(&g_DCLock);
+    if (!TryLock(&g_DCLock)) return;
     for (int i = 0; i < g_DCMapCount; ++i) {
         if (g_DCMaps[i].hMemoryDC == dc) {
             g_DCMaps[i].hWnd = hwnd;
@@ -154,7 +172,7 @@ void RegisterDC(HDC dc, HWND hwnd) {
 }
 
 void UnregisterDC(HDC dc) {
-    AcquireSRWLockExclusive(&g_DCLock);
+    if (!TryLock(&g_DCLock)) return;
     for (int i = 0; i < g_DCMapCount; ++i) {
         if (g_DCMaps[i].hMemoryDC == dc) {
             g_DCMaps[i] = g_DCMaps[--g_DCMapCount];
@@ -168,7 +186,7 @@ HWND GetWindowFromDCExtended(HDC dc) {
     if (!dc) return NULL;
     HWND hwnd = WindowFromDC(dc);
     if (hwnd) return hwnd;
-    AcquireSRWLockShared(&g_DCLock);
+    if (!TryLock(&g_DCLock, true)) return NULL;
     for (int i = 0; i < g_DCMapCount; ++i) {
         if (g_DCMaps[i].hMemoryDC == dc) {
             hwnd = g_DCMaps[i].hWnd;
@@ -284,6 +302,14 @@ COLORREF ConvertTaskMgrColor(COLORREF color, HDC hdc) {
         return color;
     }
 
+    // The light blues Windows uses for hovered and selected rows. They are so pale that the
+    // general rule below would turn them into the plain background, hiding the highlight.
+    int blueTint = (int)b - r;
+    if (b >= 240 && g >= r && b >= g && blueTint >= 16 && blueTint <= 110) {
+        int grey = 40 + (std::min)(40, blueTint / 2);
+        return RGB(grey, grey, grey);
+    }
+
     if (r > 230 && g > 230 && b > 230 && abs((int)r - g) < 12 && abs((int)g - b) < 12) {
         return GetTargetBgColor(hdc);
     }
@@ -368,9 +394,14 @@ HDC WINAPI CreateCompatibleDC_Hook(HDC hdc) {
     return hNewDC;
 }
 
+void ForgetChevrons(HDC dc);
+
 BOOL WINAPI DeleteDC_Hook(HDC hdc) {
     BOOL result = real_DeleteDC(hdc);
-    if (result) UnregisterDC(hdc);
+    if (result) {
+        UnregisterDC(hdc);
+        ForgetChevrons(hdc);
+    }
     return result;
 }
 
@@ -496,9 +527,9 @@ BOOL WINAPI PatBlt_Hook(HDC hdc, int x, int y, int w, int h, DWORD rop) {
     return real_PatBlt(hdc, x, y, w, h, rop);
 }
 
-// Match the overlay palette so a chart has the same colors on either paint path.
-bool DarkenChartPixels(BYTE *pixels, int count, GraphStyle style) {
-    int light = 0, peak = 0;
+// peak carries the strongest trace color of the chart between a full copy and later partial ones.
+bool DarkenChartPixels(BYTE *pixels, int count, GraphStyle style, int &peak, bool known) {
+    int light = 0;
     for (int i = 0; i < count; ++i) {
         const BYTE *p = pixels + i * 4;
         int low = (std::min)({p[0], p[1], p[2]});
@@ -507,7 +538,7 @@ bool DarkenChartPixels(BYTE *pixels, int count, GraphStyle style) {
         peak = (std::max)(peak, chroma);
     }
     // This is the actual frame being presented, so a uniformly light idle chart is valid.
-    if (count == 0 || light * 5 < count) return false;
+    if (count == 0 || (!known && light * 5 < count)) return false;
     for (int i = 0; i < count; ++i) {
         BYTE *p = pixels + i * 4;
         int lum = (p[0] + p[1] + p[2]) / 3;
@@ -533,19 +564,26 @@ bool DarkenChartPixels(BYTE *pixels, int count, GraphStyle style) {
     return true;
 }
 
-bool PaintChartCopy(HDC dst, HDC src, int sx, int sy, int width, int height) {
+constexpr WCHAR kChartPeakProp[] = L"TaskMgrDarkChartPeak";
+
+bool PaintChartCopy(HDC dst, int x, int y, HDC src, int sx, int sy, int width, int height) {
     GraphStyle style = g_graphStyle.load(std::memory_order_relaxed);
     if (style == GraphStyle::Off || g_iconDrawingDepth || !src || !real_BitBlt ||
-        !real_CreateCompatibleDC || !real_DeleteDC || width < 24 || height < 16 ||
+        !real_CreateCompatibleDC || !real_DeleteDC || x < 0 || y < 0 || width <= 0 || height <= 0 ||
         width > 4096 || height > 4096 || width * height > 4000000) return false;
     HWND hwnd = WindowFromDC(dst);
     WCHAR name[32];
     RECT client;
     if (!hwnd || !GetClassNameW(hwnd, name, 32) || wcscmp(name, L"CvChartWindow") != 0 ||
-        !GetClientRect(hwnd, &client) || client.right != width || client.bottom != height || !RectVisible(dst, &client) ||
+        !GetClientRect(hwnd, &client) || x + width > client.right || y + height > client.bottom ||
+        client.right < 24 || client.bottom < 16 || !RectVisible(dst, &client) ||
         GetObjectType(src) != OBJ_MEMDC || GetMapMode(src) != MM_TEXT || GetMapMode(dst) != MM_TEXT ||
         GetLayout(src) != 0 || GetLayout(dst) != 0 ||
         GetGraphicsMode(src) != GM_COMPATIBLE || GetGraphicsMode(dst) != GM_COMPATIBLE) return false;
+
+    bool whole = width == client.right && height == client.bottom;
+    int stored = static_cast<int>(reinterpret_cast<INT_PTR>(GetPropW(hwnd, kChartPeakProp)));
+    int peak = whole || !stored ? 0 : stored - 1;
 
     BITMAPINFO info = {};
     info.bmiHeader.biSize = sizeof(info.bmiHeader);
@@ -563,8 +601,9 @@ bool PaintChartCopy(HDC dst, HDC src, int sx, int sy, int width, int height) {
     if (previous && previous != HGDI_ERROR) {
         // Only read the chart's own back buffer. Never sample the screen, even when occluded.
         if (bits && real_BitBlt(buffer, 0, 0, width, height, src, sx, sy, SRCCOPY) &&
-            GdiFlush() && DarkenChartPixels(static_cast<BYTE *>(bits), width * height, style)) {
-            painted = real_BitBlt(dst, 0, 0, width, height, buffer, 0, 0, SRCCOPY) != FALSE;
+            GdiFlush() && DarkenChartPixels(static_cast<BYTE *>(bits), width * height, style, peak, !whole && stored)) {
+            if (whole) SetPropW(hwnd, kChartPeakProp, reinterpret_cast<HANDLE>(static_cast<INT_PTR>(peak + 1)));
+            painted = real_BitBlt(dst, x, y, width, height, buffer, 0, 0, SRCCOPY) != FALSE;
         }
         SelectObject(buffer, previous);
     }
@@ -573,8 +612,85 @@ bool PaintChartCopy(HDC dst, HDC src, int sx, int sy, int width, int height) {
     return painted;
 }
 
+BOOL DrawExpansionChevron(HDC dc, const RECT *rect, int direction);
+bool ChevronVisible(HDC dc, const RECT *rect, int direction);
+
+// Task Manager paints a row's chevron first and can fill the row's background afterwards.
+// Remember the chevrons of the current frame and draw them again right before it is shown.
+struct PendingChevron {
+    HDC dc;
+    RECT rect;  // Device coordinates: the origin of a paint buffer can change before it is copied.
+    RECT clip;
+    int direction;
+    DWORD time;
+};
+thread_local PendingChevron t_chevrons[128];
+thread_local int t_chevronCount = 0;
+thread_local HDC t_paintDC = NULL;
+
+void RememberChevron(HDC dc, const RECT *rect, int direction) {
+    if ((dc != t_paintDC && GetObjectType(dc) != OBJ_MEMDC)) return;
+    if (t_chevronCount == 128) t_chevronCount = 0;
+    PendingChevron item = {dc, *rect, {}, direction, GetTickCount()};
+    if (GetClipBox(dc, &item.clip) <= NULLREGION) return;  // Error or nothing visible.
+    LPtoDP(dc, reinterpret_cast<POINT *>(&item.rect), 2);
+    LPtoDP(dc, reinterpret_cast<POINT *>(&item.clip), 2);
+    for (int i = 0; i < t_chevronCount; ++i) {
+        if (t_chevrons[i].dc == dc && EqualRect(&t_chevrons[i].rect, &item.rect)) {
+            t_chevrons[i] = item;
+            return;
+        }
+    }
+    t_chevrons[t_chevronCount++] = item;
+}
+
+void ForgetChevrons(HDC dc) {
+    int kept = 0;
+    for (int i = 0; i < t_chevronCount; ++i) {
+        if (t_chevrons[i].dc != dc) t_chevrons[kept++] = t_chevrons[i];
+    }
+    t_chevronCount = kept;
+}
+
+void FlushChevrons(HDC dc) {
+    if (!t_chevronCount || !dc) return;
+    for (int i = 0; i < t_chevronCount; ++i) {
+        PendingChevron item = t_chevrons[i];
+        if (item.dc != dc || GetTickCount() - item.time > 1000) continue;  // Not of this frame.
+        int saved = SaveDC(dc);
+        if (!saved) continue;
+        DPtoLP(dc, reinterpret_cast<POINT *>(&item.rect), 2);
+        DPtoLP(dc, reinterpret_cast<POINT *>(&item.clip), 2);
+        IntersectClipRect(dc, item.clip.left, item.clip.top, item.clip.right, item.clip.bottom);
+        // Only if it was really covered: smooth edges drawn twice would look thick.
+        if (!ChevronVisible(dc, &item.rect, item.direction)) DrawExpansionChevron(dc, &item.rect, item.direction);
+        RestoreDC(dc, saved);
+    }
+    ForgetChevrons(dc);
+}
+
+decltype(&BeginPaint) real_BeginPaint;
+HDC WINAPI BeginPaint_Hook(HWND hwnd, LPPAINTSTRUCT paint) {
+    HDC dc = real_BeginPaint(hwnd, paint);
+    if (dc) {
+        ForgetChevrons(dc);
+        t_paintDC = dc;
+    }
+    return dc;
+}
+
+decltype(&EndPaint) real_EndPaint;
+BOOL WINAPI EndPaint_Hook(HWND hwnd, const PAINTSTRUCT *paint) {
+    if (paint && paint->hdc) {
+        FlushChevrons(paint->hdc);
+        if (t_paintDC == paint->hdc) t_paintDC = NULL;
+    }
+    return real_EndPaint(hwnd, paint);
+}
+
 BOOL WINAPI BitBlt_Hook(HDC hdc, int x, int y, int cx, int cy, HDC hdcSrc, int x1, int y1, DWORD rop) {
-    if (rop == SRCCOPY && x == 0 && y == 0 && PaintChartCopy(hdc, hdcSrc, x1, y1, cx, cy)) return TRUE;
+    if (rop == SRCCOPY && t_chevronCount) FlushChevrons(hdcSrc);
+    if (rop == SRCCOPY && PaintChartCopy(hdc, x, y, hdcSrc, x1, y1, cx, cy)) return TRUE;
     if (rop == WHITENESS && !PreserveBitmapColors(hdc) && GetWindowFromDCExtended(hdc)) {
         return PaintDarkPattern(hdc, x, y, cx, cy, GetTargetBgColor(hdc));
     }
@@ -583,8 +699,8 @@ BOOL WINAPI BitBlt_Hook(HDC hdc, int x, int y, int cx, int cy, HDC hdcSrc, int x
 
 BOOL WINAPI StretchBlt_Hook(HDC hdcDest, int xDest, int yDest, int wDest, int hDest,
                           HDC hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, DWORD rop) {
-    if (rop == SRCCOPY && xDest == 0 && yDest == 0 && wSrc == wDest && hSrc == hDest &&
-        PaintChartCopy(hdcDest, hdcSrc, xSrc, ySrc, wDest, hDest)) return TRUE;
+    if (rop == SRCCOPY && wSrc == wDest && hSrc == hDest &&
+        PaintChartCopy(hdcDest, xDest, yDest, hdcSrc, xSrc, ySrc, wDest, hDest)) return TRUE;
     if (rop == WHITENESS && !PreserveBitmapColors(hdcDest) && GetWindowFromDCExtended(hdcDest)) {
         return PaintDarkPattern(hdcDest, xDest, yDest, wDest, hDest, GetTargetBgColor(hdcDest));
     }
@@ -705,13 +821,93 @@ int ExpansionGlyphDirection(LPCWSTR name, int part, int state) {
     return 0;
 }
 
+// ChevronRight and ChevronDown of the icon font that Windows itself uses for its arrows.
+struct ChevronFont {
+    int height = 0;  // 0: not created yet, -1: the font is not installed.
+    HFONT font = NULL;
+    GLYPHMETRICS metrics[2] = {};
+};
+constexpr WCHAR kChevronGlyphs[2] = {0xE76C, 0xE70D};
+thread_local ChevronFont t_chevronFont;
+
+bool PrepareChevronFont(HDC dc, int height) {
+    ChevronFont &cache = t_chevronFont;
+    if (cache.height == -1) return false;
+    if (cache.height == height) return SelectObject(dc, cache.font) != NULL;
+    HFONT replaced = cache.font;
+    cache = {};
+    for (LPCWSTR name : {L"Segoe MDL2 Assets", L"Segoe Fluent Icons"}) {
+        // Grey smoothing: ClearType would leave colored edges on such thin strokes.
+        HFONT font = CreateFontW(-height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                 OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, name);
+        if (!font) continue;
+        HGDIOBJ previous = SelectObject(dc, font);
+        WCHAR actual[LF_FACESIZE] = {};
+        WORD indices[2] = {};
+        const MAT2 identity = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+        if (GetTextFaceW(dc, LF_FACESIZE, actual) && _wcsicmp(actual, name) == 0 &&
+            GetGlyphIndicesW(dc, kChevronGlyphs, 2, indices, GGI_MARK_NONEXISTING_GLYPHS) == 2 &&
+            indices[0] != 0xFFFF && indices[1] != 0xFFFF &&
+            GetGlyphOutlineW(dc, kChevronGlyphs[0], GGO_METRICS, &cache.metrics[0], 0, NULL, &identity) != GDI_ERROR &&
+            GetGlyphOutlineW(dc, kChevronGlyphs[1], GGO_METRICS, &cache.metrics[1], 0, NULL, &identity) != GDI_ERROR) {
+            cache.font = font;
+            cache.height = height;
+            if (replaced) DeleteObject(replaced);
+            return true;
+        }
+        SelectObject(dc, previous);
+        DeleteObject(font);
+    }
+    if (replaced) DeleteObject(replaced);
+    cache.height = -1;
+    return false;
+}
+
+bool DrawChevronGlyph(HDC dc, const RECT *rect, int direction) {
+    int size = (std::min)(rect->right - rect->left, rect->bottom - rect->top);
+    if (size < 5) return false;
+    int saved = SaveDC(dc);
+    if (!saved) return false;
+    bool drawn = false;
+    // 9 px at 100% scaling, the size Windows uses for tree chevrons.
+    if (PrepareChevronFont(dc, (std::min)(size, MulDiv(9, GetDeviceCaps(dc, LOGPIXELSY), 96)))) {
+        // Center the visible shape, not the character cell around it.
+        const GLYPHMETRICS &shape = t_chevronFont.metrics[direction == 1 ? 0 : 1];
+        int x = (rect->left + rect->right - static_cast<int>(shape.gmBlackBoxX)) / 2 - shape.gmptGlyphOrigin.x;
+        int y = (rect->top + rect->bottom - static_cast<int>(shape.gmBlackBoxY)) / 2 + shape.gmptGlyphOrigin.y;
+        SetTextAlign(dc, TA_LEFT | TA_BASELINE | TA_NOUPDATECP);
+        SetTextCharacterExtra(dc, 0);
+        SetBkMode(dc, TRANSPARENT);
+        real_SetTextColor(dc, RGB(255, 255, 255));
+        drawn = (real_ExtTextOutW ? real_ExtTextOutW : ExtTextOutW)(
+            dc, x, y, ETO_CLIPPED, rect, &kChevronGlyphs[direction == 1 ? 0 : 1], 1, NULL) != FALSE;
+    }
+    RestoreDC(dc, saved);
+    return drawn;
+}
+
+// Is the chevron still there? Every chevron crosses the middle line of its box.
+bool ChevronVisible(HDC dc, const RECT *rect, int direction) {
+    int cx = (rect->left + rect->right) / 2, cy = (rect->top + rect->bottom) / 2;
+    COLORREF base = direction == 1 ? GetPixel(dc, rect->left, cy) : GetPixel(dc, cx, rect->top);
+    if (base == CLR_INVALID) return true;  // Clipped: nothing of it is being shown now.
+    int length = direction == 1 ? rect->right - rect->left : rect->bottom - rect->top;
+    for (int i = 1; i < length; ++i) {
+        COLORREF pixel = direction == 1 ? GetPixel(dc, rect->left + i, cy) : GetPixel(dc, cx, rect->top + i);
+        if (pixel != CLR_INVALID && GetGValue(pixel) > GetGValue(base) + 50) return true;
+    }
+    return false;
+}
+
 BOOL DrawExpansionChevron(HDC dc, const RECT *rect, int direction) {
     if (!rect || !direction || !real_CreatePen) return FALSE;
+    if (DrawChevronGlyph(dc, rect, direction)) return TRUE;
     int width = rect->right - rect->left;
     int height = rect->bottom - rect->top;
     int size = width < height ? width : height;
     if (size < 5) return FALSE;
-    int radius = size / 4;
+    // About 4 px at 100% scaling, like the original glyph, even if the element is as tall as the row.
+    int radius = (std::min)(size / 4, MulDiv(4, GetDeviceCaps(dc, LOGPIXELSY), 96));
     if (radius < 2) radius = 2;
     int stroke = size >= 20 ? 2 : 1;
     HPEN pen = real_CreatePen(PS_SOLID, stroke, RGB(255, 255, 255));
@@ -742,6 +938,56 @@ BOOL DrawExpansionChevron(HDC dc, const RECT *rect, int direction) {
     return result;
 }
 
+// Fills only where something light would otherwise shine through.
+bool DarkenLightArea(HDC dc, const RECT *rect, COLORREF color) {
+    COLORREF pixel = GetPixel(dc, (rect->left + rect->right) / 2, (rect->top + rect->bottom) / 2);
+    return pixel != CLR_INVALID && IsNearWhite(pixel) && FillSolidRect(dc, rect, color);
+}
+
+bool IsTreeTheme(HTHEME theme, LPCWSTR tracked) {
+    if (IsThemeClass(tracked, L"TreeView")) return true;
+    WCHAR name[128] = {};
+    return theme && g_GetThemeClass && SUCCEEDED(g_GetThemeClass(theme, name, 128)) &&
+           IsThemeClass(name, L"TreeView");
+}
+
+// What happened while one DirectUI element was painting itself.
+struct DuiPaintState {
+    void *element = nullptr;
+    bool chevron = false;     // The expand/collapse image of a process row.
+    bool background = false;  // The element has a themed background, whether or not it drew.
+    int glyphState = 0;       // 1 collapsed, 2 expanded, 0 unknown.
+};
+thread_local DuiPaintState *t_duiPaint = nullptr;
+
+// TVP_TREEITEM: the background of process rows and of the Performance sidebar entries.
+bool DrawDarkTreeItem(HDC dc, int state, const RECT *rect) {
+    switch (state) {
+        case TREIS_HOT:              return FillSolidRect(dc, rect, RGB(50, 50, 50)) != 0;
+        case TREIS_SELECTED:         return FillSolidRect(dc, rect, RGB(62, 62, 62)) != 0;
+        case TREIS_SELECTEDNOTFOCUS: return FillSolidRect(dc, rect, RGB(55, 55, 55)) != 0;
+        case TREIS_HOTSELECTED:      return FillSolidRect(dc, rect, RGB(74, 74, 74)) != 0;
+    }
+    // A normal row is transparent in the original theme. Filling it here is what used to
+    // erase the highlight and the chevron painted underneath.
+    DarkenLightArea(dc, rect, RGB(15, 15, 15));
+    return true;
+}
+
+// Rows and chevrons for both theme drawing functions.
+bool DrawDarkTreePart(HTHEME theme, LPCWSTR cls, HDC dc, int part, int state, const RECT *rect) {
+    if (part != TVP_TREEITEM && part != TVP_GLYPH && part != TVP_HOTGLYPH) return false;
+    if (!IsTreeTheme(theme, cls)) return false;
+    if (part == TVP_TREEITEM) return DrawDarkTreeItem(dc, state, rect);
+    int direction = ExpansionGlyphDirection(L"TreeView", part, state);
+    // DuiPaintChevron draws it as soon as this element is done painting.
+    if (direction && t_duiPaint && t_duiPaint->chevron && g_drawChevrons.load(std::memory_order_relaxed)) return true;
+    if (!direction || !g_drawChevrons.load(std::memory_order_relaxed) ||
+        !DrawExpansionChevron(dc, rect, direction)) return false;
+    RememberChevron(dc, rect, direction);
+    return true;
+}
+
 bool DrawDarkTab(HDC dc, int part, int state, const RECT *rect) {
     bool item = part >= TABP_TABITEM && part <= TABP_TOPTABITEMBOTHEDGE;
     if (!item && part != TABP_PANE && part != TABP_BODY) return false;
@@ -761,18 +1007,26 @@ bool DrawDarkTab(HDC dc, int part, int state, const RECT *rect) {
     return true;
 }
 
+void NoteThemePart(int part, int state) {
+    if (t_duiPaint && t_duiPaint->chevron && (part == TVP_GLYPH || part == TVP_HOTGLYPH) &&
+        (state == GLPS_CLOSED || state == GLPS_OPENED)) t_duiPaint->glyphState = state;
+}
+
 using DrawThemeBackgroundEx_t = HRESULT (WINAPI *)(HTHEME, HDC, int, int, const RECT *, const DTBGOPTS *);
 DrawThemeBackgroundEx_t real_DrawThemeBackgroundEx;
 HRESULT WINAPI DrawThemeBackgroundEx_Hook(HTHEME theme, HDC dc, int part, int state,
                                          const RECT *rect, const DTBGOPTS *options) {
+    NoteThemePart(part, state);
     if (rect && (!options || (options->dwSize == sizeof(DTBGOPTS) && !(options->dwFlags & ~DTBG_CLIPRECT)))) {
         LPCWSTR cls = GetThemeClassName(theme);
         bool tab = IsThemeClass(cls, L"Tab");
         int direction = g_drawChevrons.load(std::memory_order_relaxed) ? ExpansionGlyphDirection(cls, part, state) : 0;
-        if (tab || direction) {
+        bool tree = part == TVP_TREEITEM || part == TVP_GLYPH || part == TVP_HOTGLYPH;
+        if (tab || direction || tree) {
             const RECT *clipRect = options && (options->dwFlags & DTBG_CLIPRECT) ? &options->rcClip : nullptr;
             ThemeClipScope clip(dc, clipRect);
-            if (clip.Ready(clipRect) &&
+            if (clip.Ready(clipRect) && tree && !tab && DrawDarkTreePart(theme, cls, dc, part, state, rect)) return S_OK;
+            if (clip.Ready(clipRect) && (tab || direction) &&
                 (tab ? DrawDarkTab(dc, part, state, rect) : DrawExpansionChevron(dc, rect, direction))) return S_OK;
         }
     }
@@ -780,6 +1034,7 @@ HRESULT WINAPI DrawThemeBackgroundEx_Hook(HTHEME theme, HDC dc, int part, int st
 }
 
 HRESULT WINAPI DrawThemeBackground_Hook(HTHEME hTheme, HDC hdc, int iPartId, int iStateId, const RECT *pRect, const RECT *pClipRect) {
+    NoteThemePart(iPartId, iStateId);
     if (!real_DrawThemeBackground) {
         return DrawThemeBackground(hTheme, hdc, iPartId, iStateId, pRect, pClipRect);
     }
@@ -789,6 +1044,8 @@ HRESULT WINAPI DrawThemeBackground_Hook(HTHEME hTheme, HDC hdc, int iPartId, int
     if (!clip.Ready(pClipRect)) return real_DrawThemeBackground(hTheme, hdc, iPartId, iStateId, pRect, pClipRect);
 
     LPCWSTR cls = hTheme ? GetThemeClassName(hTheme) : NULL;
+    if (DrawDarkTreePart(hTheme, cls, hdc, iPartId, iStateId, pRect)) return S_OK;
+
     int direction = ExpansionGlyphDirection(cls, iPartId, iStateId);
     if (direction) {
         if (g_drawChevrons.load(std::memory_order_relaxed) &&
@@ -871,23 +1128,6 @@ HRESULT WINAPI DrawThemeBackground_Hook(HTHEME hTheme, HDC hdc, int iPartId, int
         }
     }
 
-    if (cls && wcscmp(cls, L"TreeView") == 0) {
-        // 1. Always let the original theme engine run FIRST.
-        // This keeps the internal graphics buffers synchronized and prevents drawing from being discarded.
-        HRESULT hr = real_DrawThemeBackground(hTheme, hdc, iPartId, iStateId, pRect, pClipRect);
-
-        // 2. Part 1 = TVP_TREEITEM (The standard row background)
-        if (iPartId == 1) {
-            FillSolidRect(hdc, pRect, RGB(15, 15, 15));
-        }
-        else {
-            // For any other sub-parts (like control boundaries), paint it dark safely
-            FillSolidRect(hdc, pRect, RGB(15, 15, 15));
-        }
-
-        return hr;
-    }
-
     if (cls && wcscmp(cls, L"Header") == 0) {
         FillSolidRect(hdc, pRect, RGB(30, 30, 30));
         
@@ -907,16 +1147,20 @@ HRESULT WINAPI DrawThemeBackground_Hook(HTHEME hTheme, HDC hdc, int iPartId, int
     return real_DrawThemeBackground(hTheme, hdc, iPartId, iStateId, pRect, pClipRect);
 }
 
+std::atomic<HWND> g_mainWindow{NULL};
+
 HWND WINAPI CreateWindowExW_Hook(DWORD dwExStyle, LPCWSTR lpszClassName, LPCWSTR lpszWindowName, DWORD dwStyle, int x, int y, int nWidth, int nHeight, HWND hwndParent, HMENU hMenu, HINSTANCE hInstance, LPVOID lpParam) {
     HWND hwnd = real_CreateWindowExW ? real_CreateWindowExW(dwExStyle, lpszClassName, lpszWindowName, dwStyle, x, y, nWidth, nHeight, hwndParent, hMenu, hInstance, lpParam) : 
                                      CreateWindowExW(dwExStyle, lpszClassName, lpszWindowName, dwStyle, x, y, nWidth, nHeight, hwndParent, hMenu, hInstance, lpParam);
     
-    if (hwnd) {
+    // Message-only windows (COM, input methods, timers) are never drawn. Leave them alone.
+    if (hwnd && hwndParent != HWND_MESSAGE) {
         DWORD pid;
         GetWindowThreadProcessId(hwnd, &pid);
         if (pid == GetCurrentProcessId()) {
             WCHAR szClass[64] = {0};
             GetClassNameW(hwnd, szClass, 64);
+            if (wcscmp(szClass, L"TaskManagerWindow") == 0) g_mainWindow = hwnd;
             
             if (wcscmp(szClass, L"#32770") == 0 && !(dwStyle & WS_CHILD)) {
                 if (AllowDarkModeForWindow) AllowDarkModeForWindow(hwnd, TRUE);
@@ -961,6 +1205,8 @@ BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
     DWORD pid;
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid == GetCurrentProcessId()) {
+        WCHAR name[64] = {};
+        if (GetClassNameW(hwnd, name, 64) && wcscmp(name, L"TaskManagerWindow") == 0) g_mainWindow = hwnd;
         RefreshDarkTitle(hwnd);
         RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
@@ -1190,6 +1436,25 @@ LRESULT WINAPI DefWindowProcW_Hook(HWND hwnd, UINT message, WPARAM wParam, LPARA
     if (message == WM_NCACTIVATE || message == WM_THEMECHANGED || message == WM_SHOWWINDOW) {
         RefreshDarkTitle(hwnd);
     }
+    if (message == WM_ERASEBKGND && wParam) {
+        // Windows fills the class brush itself here, out of reach of the drawing hooks.
+        ULONG_PTR brush = GetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND);
+        COLORREF color = CLR_INVALID;
+        LOGBRUSH info = {};
+        if (brush > 0 && brush <= COLOR_MENUBAR + 1) {
+            color = real_GetSysColor(static_cast<int>(brush - 1));
+        } else if (brush && GetObjectW(reinterpret_cast<HGDIOBJ>(brush), sizeof(info), &info) == sizeof(info) &&
+                   info.lbStyle == BS_SOLID) {
+            color = info.lbColor;
+        }
+        WCHAR root[64] = {};
+        RECT client;
+        if (color != CLR_INVALID && IsNearWhite(color) && GetClientRect(hwnd, &client) &&
+            GetClassNameW(GetAncestor(hwnd, GA_ROOT), root, 64) && wcscmp(root, L"TaskManagerWindow") == 0) {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            if (FillSolidRect(dc, &client, GetTargetBgColor(dc))) return 1;
+        }
+    }
     if ((message == 0x0091 || message == 0x0092) && lParam) {
         WCHAR name[64] = {};
         GetClassNameW(hwnd, name, 64);
@@ -1358,6 +1623,224 @@ int WINAPI GdipGraphicsClear_Hook(void *graphics, DWORD color) {
     return real_GdipGraphicsClear(graphics, color);
 }
 
+// --- DirectUI -------------------------------------------------------------------------------
+// Task Manager asks the theme for the highlight and the chevron of a row, but with the dark
+// theme applied those requests draw nothing. Draw them here, from the elements themselves.
+using DuiPaint_t = void (*)(void *, HDC, const RECT *, const RECT *, RECT *, RECT *);
+using DuiPaintBackground_t = void (*)(void *, HDC, void *, const RECT *, const RECT *, const RECT *, const RECT *);
+using DuiFill_t = void (*)(void *, HDC, unsigned long, int, int, int, int, bool);
+DuiPaint_t real_DuiPaint;
+DuiPaintBackground_t real_DuiPaintBackground;
+DuiFill_t real_DuiFill;
+
+struct {
+    ATOM (*GetID)(void *);
+    void *(*GetParent)(void *);
+    void *(*FindDescendent)(void *, ATOM);
+    LPCWSTR (*GetClass)(void *, void **);
+    const SIZE *(*GetExtent)(void *, void **);
+    const POINT *(*GetLocation)(void *, void **);
+    void (*Release)(void *);
+    bool (*GetSelected)(void *);
+    bool (*GetMouseWithin)(void *);
+    bool (*GetMouseFocused)(void *);
+    bool (*GetEnabled)(void *);
+    const BYTE *(*GetFill)(void *);
+    bool ready;
+} g_dui;
+
+bool DuiHasClass(void *element, LPCWSTR expected) {
+    void *value = nullptr;
+    LPCWSTR name = g_dui.GetClass(element, &value);
+    bool same = name && wcscmp(name, expected) == 0;
+    if (value) g_dui.Release(value);
+    return same;
+}
+
+SIZE DuiExtent(void *element) {
+    void *value = nullptr;
+    const SIZE *size = g_dui.GetExtent(element, &value);
+    SIZE result = size ? *size : SIZE{};
+    if (value) g_dui.Release(value);
+    return result;
+}
+
+LONG DuiTop(void *element) {
+    void *value = nullptr;
+    const POINT *point = g_dui.GetLocation(element, &value);
+    LONG result = point ? point->y : 0;
+    if (value) g_dui.Release(value);
+    return result;
+}
+
+// The row that belongs to this very element. An expanded group also contains the rows of its
+// child processes, which must not be mistaken for its own.
+void *DuiOwnRow(void *element) {
+    ATOM id = FindAtomW(L"TmViewRow");
+    void *row = id ? g_dui.FindDescendent(element, id) : nullptr;
+    return row && row != element && g_dui.GetParent(row) == element ? row : nullptr;
+}
+
+void DuiPaintHighlight(void *element, HDC dc, const RECT *bounds, const RECT *clip) {
+    RECT area = *bounds;
+    bool hot;
+    if (void *row = DuiOwnRow(element)) {
+        area.top += DuiTop(row);
+        area.bottom = (std::min)(area.bottom, area.top + DuiExtent(row).cy);
+        hot = g_dui.GetMouseWithin(row) || g_dui.GetMouseFocused(element);
+    } else if (DuiHasClass(element, L"dashSidebarActionButton")) {
+        hot = g_dui.GetMouseWithin(element);
+    } else {
+        return;
+    }
+    bool selected = g_dui.GetSelected(element);
+    if (!hot && !selected) return;
+    if (clip && !IntersectRect(&area, &area, clip)) return;
+    if (area.bottom <= area.top || area.right <= area.left) return;
+    int state = hot ? (selected ? TREIS_HOTSELECTED : TREIS_HOT) : TREIS_SELECTED;
+    DrawDarkTreeItem(dc, state, &area);
+    static std::atomic<int> logged{0};
+    if (logged < 6 && logged++ < 6) Wh_Log(L"Highlight: state %d, %dx%d", state, (int)(area.right - area.left), (int)(area.bottom - area.top));
+}
+
+void DuiPaintChevron(void *element, HDC dc, const RECT *bounds, const RECT *clip, const DuiPaintState &paint) {
+    static std::atomic<int> themed{0}, plain{0}, logged{0};
+    // Walk up to the element that owns the row, to see whether the group is open.
+    void *owner = nullptr, *row = nullptr;
+    void *current = g_dui.GetParent(element);
+    for (int depth = 0; current && depth < 5; ++depth) {
+        row = DuiOwnRow(current);
+        if (row) { owner = current; break; }
+        void *parent = g_dui.GetParent(current);
+        if (parent == current) break;
+        current = parent;
+    }
+    int ownerHeight = owner ? DuiExtent(owner).cy : 0;
+    int rowHeight = row ? DuiExtent(row).cy : 0;
+    bool known = paint.glyphState || paint.background;
+    if (logged < 12 && logged++ < 12) {
+        Wh_Log(L"Chevron: glyph state %d, background %d, enabled %d, %dx%d, row %d of %d", paint.glyphState,
+               paint.background, g_dui.GetEnabled(element), (int)(bounds->right - bounds->left),
+               (int)(bounds->bottom - bounds->top), rowHeight, ownerHeight);
+    }
+    if (known) ++themed; else ++plain;
+    if (!g_drawChevrons.load(std::memory_order_relaxed)) return;
+    if (!known) {
+        // A row without children normally has no image background. Only if no row at all has
+        // one is that no longer a usable sign; then go by the kind of row.
+        if (themed || plain < 8 || !owner || !g_dui.GetEnabled(element) ||
+            !DuiHasClass(owner, L"TmParentViewItemSelectorClass")) return;
+    }
+    int state = paint.glyphState;
+    if (!state) state = rowHeight > 0 && ownerHeight * 2 > rowHeight * 3 ? GLPS_OPENED : GLPS_CLOSED;
+    ThemeClipScope scope(dc, clip);
+    if (!scope.Ready(clip)) return;
+    if (DrawExpansionChevron(dc, bounds, state)) RememberChevron(dc, bounds, state);
+}
+
+void DuiPaint_Hook(void *element, HDC dc, const RECT *bounds, const RECT *clip, RECT *skipBorder, RECT *skipContent) {
+    ATOM id = g_dui.GetID(element);
+    DuiPaintState paint;
+    paint.element = element;
+    paint.chevron = id && id == FindAtomW(L"ViewExpandoButtonImage");
+    DuiPaintState *previous = t_duiPaint;
+    t_duiPaint = &paint;
+    real_DuiPaint(element, dc, bounds, clip, skipBorder, skipContent);
+    t_duiPaint = previous;
+    if (!dc || !bounds) return;
+    if (paint.chevron) DuiPaintChevron(element, dc, bounds, clip, paint);
+    else DuiPaintHighlight(element, dc, bounds, clip);  // Its children are painted afterwards.
+}
+
+// A see-through heat map color of a hovered or selected row, as a grey that keeps its strength.
+bool IsHeatColor(COLORREF color, int minimum) {
+    int r = GetRValue(color), g = GetGValue(color), b = GetBValue(color);
+    return r >= minimum && r >= g && g > b && r - b >= 8 && g * 100 >= r * 70;
+}
+
+void DuiFill_Hook(void *element, HDC dc, unsigned long color, int left, int top, int right, int bottom, bool alpha) {
+    COLORREF rgb = color & 0xFFFFFF;
+    if (alpha && (color >> 24) != 0 && (color >> 24) != 255 && IsHeatColor(rgb, 200)) {
+        int grey = (std::min)(130, GetRValue(ConvertTaskMgrColor(rgb, dc)) + 35);
+        color = (color & 0xFF000000) | RGB(grey, grey, grey);
+    }
+    real_DuiFill(element, dc, color, left, top, right, bottom, alpha);
+}
+
+void DuiPaintBackground_Hook(void *element, HDC dc, void *value, const RECT *bounds,
+                             const RECT *clip, const RECT *exclude, const RECT *target) {
+    real_DuiPaintBackground(element, dc, value, bounds, clip, exclude, target);
+    if (!dc || !bounds || g_iconDrawingDepth) return;
+    if (t_duiPaint && t_duiPaint->element == element) {
+        // Value type 9 is a fill; its first byte is 0 for a plain color and set for a theme part.
+        if (t_duiPaint->chevron && value && g_dui.GetFill &&
+            (static_cast<int>(*static_cast<const DWORD *>(value) << 26) >> 26) == 9) {
+            const BYTE *fill = g_dui.GetFill(value);
+            t_duiPaint->background = fill && *fill != 0;
+        }
+    } else if (g_dui.ready) {
+        DuiPaintHighlight(element, dc, bounds, clip);
+    }
+    // Sample a visible spot: the middle can be outside the part being repainted.
+    RECT visible;
+    if (GetClipBox(dc, &visible) <= NULLREGION || !IntersectRect(&visible, &visible, bounds) ||
+        (clip && !IntersectRect(&visible, &visible, clip))) return;
+    LONG width = bounds->right - bounds->left;
+    LONG height = bounds->bottom - bounds->top;
+    // The bar between the Performance sidebar and the charts: a long piece and two short ends.
+    if (width >= 5 && width <= 24 && height >= 24 && height >= width * 2) {
+        DarkenLightArea(dc, &visible, RGB(30, 30, 30));
+        return;
+    }
+    // Heat map cells that were blended some other way than through Element::_Fill.
+    if (g_dui.ready && width >= 24 && height >= 12) {
+        void *parent = g_dui.GetParent(element);
+        ATOM id = FindAtomW(L"TmViewRow");
+        if (parent && id && g_dui.GetID(parent) == id) {
+            COLORREF pixel = GetPixel(dc, (visible.left + visible.right) / 2, (visible.top + visible.bottom) / 2);
+            if (pixel != CLR_INVALID && IsHeatColor(pixel, 45)) {
+                int grey = 52 + (std::min)(24, (GetRValue(pixel) - GetBValue(pixel)) / 3);
+                FillSolidRect(dc, &visible, RGB(grey, grey, grey));
+            }
+        }
+    }
+}
+
+template <class T>
+bool DuiExport(HMODULE module, const char *name, T &function) {
+    function = reinterpret_cast<T>(reinterpret_cast<void *>(GetProcAddress(module, name)));
+    if (!function) Wh_Log(L"dui70 export not found: %S", name);
+    return function != nullptr;
+}
+
+void InitDirectUIHooks() {
+    HMODULE module = GetModuleHandleW(L"dui70.dll");
+    if (!module) module = LoadLibraryExW(L"dui70.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) return;
+    bool ready = DuiExport(module, "?GetID@Element@DirectUI@@QEAAGXZ", g_dui.GetID);
+    ready &= DuiExport(module, "?GetParent@Element@DirectUI@@QEAAPEAV12@XZ", g_dui.GetParent);
+    ready &= DuiExport(module, "?FindDescendent@Element@DirectUI@@QEAAPEAV12@G@Z", g_dui.FindDescendent);
+    ready &= DuiExport(module, "?GetClass@Element@DirectUI@@QEAAPEBGPEAPEAVValue@2@@Z", g_dui.GetClass);
+    ready &= DuiExport(module, "?GetExtent@Element@DirectUI@@QEAAPEBUtagSIZE@@PEAPEAVValue@2@@Z", g_dui.GetExtent);
+    ready &= DuiExport(module, "?GetLocation@Element@DirectUI@@QEAAPEBUtagPOINT@@PEAPEAVValue@2@@Z", g_dui.GetLocation);
+    ready &= DuiExport(module, "?Release@Value@DirectUI@@QEAAXXZ", g_dui.Release);
+    ready &= DuiExport(module, "?GetSelected@Element@DirectUI@@QEAA_NXZ", g_dui.GetSelected);
+    ready &= DuiExport(module, "?GetMouseWithin@Element@DirectUI@@QEAA_NXZ", g_dui.GetMouseWithin);
+    ready &= DuiExport(module, "?GetMouseFocused@Element@DirectUI@@QEAA_NXZ", g_dui.GetMouseFocused);
+    ready &= DuiExport(module, "?GetEnabled@Element@DirectUI@@QEAA_NXZ", g_dui.GetEnabled);
+    DuiExport(module, "?GetFill@Value@DirectUI@@QEAAPEBUFill@2@XZ", g_dui.GetFill);
+    g_dui.ready = ready;
+
+    void *paint, *background, *fill;
+    if (DuiExport(module, "?PaintBackground@Element@DirectUI@@QEAAXPEAUHDC__@@PEAVValue@2@AEBUtagRECT@@222@Z", background))
+        Wh_SetFunctionHook(background, reinterpret_cast<void *>(DuiPaintBackground_Hook), reinterpret_cast<void **>(&real_DuiPaintBackground));
+    if (DuiExport(module, "?_Fill@Element@DirectUI@@IEAAXPEAUHDC__@@KHHHH_N@Z", fill))
+        Wh_SetFunctionHook(fill, reinterpret_cast<void *>(DuiFill_Hook), reinterpret_cast<void **>(&real_DuiFill));
+    if (ready && DuiExport(module, "?Paint@Element@DirectUI@@UEAAXPEAUHDC__@@PEBUtagRECT@@1PEAU4@2@Z", paint))
+        Wh_SetFunctionHook(paint, reinterpret_cast<void *>(DuiPaint_Hook), reinterpret_cast<void **>(&real_DuiPaint));
+    Wh_Log(L"DirectUI drawing: %s", ready ? L"ready" : L"incomplete");
+}
+
 void InitGdipHooks() {
     HMODULE module = GetModuleHandleW(L"gdiplus.dll");
     if (!module) module = LoadLibraryW(L"gdiplus.dll");
@@ -1386,12 +1869,208 @@ void InitDarkMode() {
         
         FlushMenuThemes = (pfnFlushMenuThemes)GetProcAddress(hUxTheme, MAKEINTRESOURCEA(136));
         if (FlushMenuThemes) FlushMenuThemes();
+
+        g_GetThemeClass = (GetThemeClass_t)GetProcAddress(hUxTheme, MAKEINTRESOURCEA(74));
+    }
+}
+
+// --- Freeze report ---------------------------------------------------------------------------
+// A small thread checks every two seconds that the window still answers. If it does not, the
+// thread notes where every thread of Task Manager is waiting. While another thread is paused
+// it only copies raw memory into fixed buffers, so the check itself cannot get stuck.
+std::atomic<bool> g_hangReports{true};
+HANDLE g_watchStop = NULL;
+HANDLE g_watchThread = NULL;
+
+struct ReportModule { BYTE *base; char name[48]; };
+struct Report {
+    HANDLE file;
+    ReportModule modules[128];
+    int moduleCount;
+    ULONG_PTR stack[6144];
+};
+Report g_report;
+
+void ReportLine(const char *format, ...) {
+    char text[512];
+    va_list args;
+    va_start(args, format);
+    int length = vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    if (length <= 0) return;
+    DWORD written;
+    WriteFile(g_report.file, text, (std::min)(length, static_cast<int>(sizeof(text)) - 1), &written, NULL);
+}
+
+// Module base of a code address, or null when the address is not code of a loaded module.
+BYTE *CodeModule(ULONG_PTR address, const char **name) {
+    MEMORY_BASIC_INFORMATION info;
+    if (address < 0x10000 || !VirtualQuery(reinterpret_cast<void *>(address), &info, sizeof(info)) ||
+        info.State != MEM_COMMIT || info.Type != MEM_IMAGE ||
+        !(info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) return nullptr;
+    BYTE *base = static_cast<BYTE *>(info.AllocationBase);
+    for (int i = 0; i < g_report.moduleCount; ++i) {
+        if (g_report.modules[i].base == base) { *name = g_report.modules[i].name; return base; }
+    }
+    if (g_report.moduleCount >= 128) { *name = "?"; return base; }
+    ReportModule &module = g_report.modules[g_report.moduleCount++];
+    module.base = base;
+    WCHAR path[MAX_PATH] = {};
+    K32GetMappedFileNameW(GetCurrentProcess(), base, path, MAX_PATH);
+    LPCWSTR file = wcsrchr(path, L'\\');
+    snprintf(module.name, sizeof(module.name), "%ls", file ? file + 1 : L"?");
+    *name = module.name;
+    return base;
+}
+
+bool FollowsCall(ULONG_PTR address) {
+    BYTE code[7] = {};
+    SIZE_T read;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void *>(address - 7), code, 7, &read)) return false;
+    if (code[2] == 0xE8) return true;                               // call rel32
+    for (int i : {5, 4, 1, 0}) if (code[i] == 0xFF && ((code[i + 1] >> 3) & 7) == 2) return true;  // call [mem] / reg
+    return false;
+}
+
+void ReportAddress(ULONG_PTR address) {
+    const char *module = "?";
+    BYTE *base = CodeModule(address, &module);
+    if (!base) return;
+    DWORD rva = static_cast<DWORD>(address - reinterpret_cast<ULONG_PTR>(base));
+    const char *best = "";
+    DWORD bestRva = 0;
+    auto dos = reinterpret_cast<IMAGE_DOS_HEADER *>(base);
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+    DWORD table = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    if (table) {
+        auto exports = reinterpret_cast<IMAGE_EXPORT_DIRECTORY *>(base + table);
+        auto names = reinterpret_cast<DWORD *>(base + exports->AddressOfNames);
+        auto ordinals = reinterpret_cast<WORD *>(base + exports->AddressOfNameOrdinals);
+        auto functions = reinterpret_cast<DWORD *>(base + exports->AddressOfFunctions);
+        for (DWORD i = 0; i < exports->NumberOfNames; ++i) {
+            DWORD start = functions[ordinals[i]];
+            if (start <= rva && start > bestRva) { bestRva = start; best = reinterpret_cast<char *>(base + names[i]); }
+        }
+    }
+    if (*best) ReportLine("    %s+0x%lX  (%.90s+0x%lX)\r\n", module, rva, best, rva - bestRva);
+    else ReportLine("    %s+0x%lX\r\n", module, rva);
+}
+
+void ReportThread(DWORD id, bool window) {
+    HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, id);
+    if (!thread) return;
+    CONTEXT context = {};
+    context.ContextFlags = CONTEXT_CONTROL;
+    SIZE_T bytes = 0;
+    bool ok = false;
+    if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+        MEMORY_BASIC_INFORMATION info;
+        if (GetThreadContext(thread, &context) &&
+            VirtualQuery(reinterpret_cast<void *>(context.Rsp), &info, sizeof(info))) {
+            SIZE_T size = static_cast<BYTE *>(info.BaseAddress) + info.RegionSize - reinterpret_cast<BYTE *>(context.Rsp);
+            ok = ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void *>(context.Rsp), g_report.stack,
+                                   (std::min)(size, sizeof(g_report.stack)), &bytes) != FALSE;
+        }
+        ResumeThread(thread);
+    }
+    CloseHandle(thread);
+    if (!ok) return;
+    ReportLine("  Thread %lu%s\r\n", id, window ? " (window)" : "");
+    ReportAddress(context.Rip);
+    int left = window ? 70 : 16;
+    for (SIZE_T i = 0; i < bytes / sizeof(ULONG_PTR) && left > 0; ++i) {
+        const char *name;
+        if (CodeModule(g_report.stack[i], &name) && FollowsCall(g_report.stack[i])) {
+            ReportAddress(g_report.stack[i]);
+            --left;
+        }
+    }
+}
+
+void WriteHangReport(const char *reason, DWORD windowThread, ULONGLONG uptime) {
+    WCHAR path[MAX_PATH + 64];
+    DWORD length = GetTempPathW(MAX_PATH, path);
+    if (!length || length >= MAX_PATH) return;
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    swprintf(path + length, 64, L"TaskMgr-hang-%04u%02u%02u-%02u%02u%02u-%lu.txt", now.wYear, now.wMonth,
+             now.wDay, now.wHour, now.wMinute, now.wSecond, GetCurrentProcessId());
+    // CREATE_NEW: never write into something that already exists under this name.
+    g_report.file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (g_report.file == INVALID_HANDLE_VALUE) return;
+    g_report.moduleCount = 0;
+    ReportLine("Task Manager dark mode 1.13.0\r\nReason: %s\r\nRunning for: %llu ms\r\n", reason, uptime);
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 entry = {};
+        entry.dwSize = sizeof(entry);
+        int count = 0;
+        for (BOOL more = Thread32First(snapshot, &entry); more && count < 64; more = Thread32Next(snapshot, &entry)) {
+            if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == GetCurrentThreadId()) continue;
+            ReportThread(entry.th32ThreadID, entry.th32ThreadID == windowThread);
+            ++count;
+        }
+        CloseHandle(snapshot);
+    }
+    CloseHandle(g_report.file);
+    Wh_Log(L"Freeze report written: %s", path);
+}
+
+DWORD WINAPI WatchThread(void *) {
+    ULONGLONG start = GetTickCount64(), closed = 0;
+    DWORD windowThread = 0;
+    int reports = 0;
+    bool frozen = false;
+    while (WaitForSingleObject(g_watchStop, 2000) == WAIT_TIMEOUT) {
+        if (!g_hangReports || reports >= 3) continue;
+        const char *reason = nullptr;
+        HWND window = g_mainWindow;
+        DWORD pid = 0;
+        DWORD thread = window ? GetWindowThreadProcessId(window, &pid) : 0;
+        if (!window) {
+            if (GetTickCount64() - start > 6000) reason = "started, but no window appeared";
+        } else if (!thread || pid != GetCurrentProcessId()) {
+            if (!closed) closed = GetTickCount64();
+            else if (GetTickCount64() - closed > 3500) reason = "window closed, but Task Manager is still running";
+        } else {
+            closed = 0;
+            windowThread = thread;
+            DWORD_PTR answer;
+            SetLastError(ERROR_SUCCESS);
+            if (!SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_NORMAL, 3000, &answer) &&
+                GetLastError() == ERROR_TIMEOUT) reason = "window not responding";
+        }
+        if (reason && !frozen) {
+            WriteHangReport(reason, windowThread, GetTickCount64() - start);
+            ++reports;
+        }
+        frozen = reason != nullptr;
+    }
+    return 0;
+}
+
+void Wh_ModAfterInit() {
+    g_watchStop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (g_watchStop) g_watchThread = CreateThread(NULL, 0, WatchThread, NULL, 0, NULL);
+}
+
+void Wh_ModBeforeUninit() {
+    if (g_watchStop) SetEvent(g_watchStop);
+    if (g_watchThread) {
+        WaitForSingleObject(g_watchThread, INFINITE);  // At most one three-second check.
+        CloseHandle(g_watchThread);
+        g_watchThread = NULL;
+    }
+    if (g_watchStop) {
+        CloseHandle(g_watchStop);
+        g_watchStop = NULL;
     }
 }
 
 BOOL Wh_ModInit() {
     g_graphStyle.store(ReadGraphStyle(), std::memory_order_relaxed);
     g_drawChevrons.store(Wh_GetIntSetting(L"chevrons") != 0, std::memory_order_relaxed);
+    g_hangReports = Wh_GetIntSetting(L"hangReports") != 0;
     InitDarkMode();
 
     Wh_SetFunctionHook((void*)GetSysColor, (void*)GetSysColor_Hook, (void**)&real_GetSysColor);
@@ -1459,854 +2138,21 @@ BOOL Wh_ModInit() {
     Wh_SetFunctionHook((void*)FillRgn, (void*)FillRgn_Hook, (void**)&real_FillRgn);
     Wh_SetFunctionHook((void*)FrameRgn, (void*)FrameRgn_Hook, (void**)&real_FrameRgn);
 
+    Wh_SetFunctionHook((void*)BeginPaint, (void*)BeginPaint_Hook, (void**)&real_BeginPaint);
+    Wh_SetFunctionHook((void*)EndPaint, (void*)EndPaint_Hook, (void**)&real_EndPaint);
+
     InitGdipHooks();
+    InitDirectUIHooks();
     EnumWindows(EnumWindowsProc, 0);
     return TRUE;
 }
-static const char kOverlayWorkerSource[] = R"WHOVERLAY(using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Drawing;
-using System.Drawing.Imaging;
-using System.Drawing.Drawing2D;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading;
-using System.Windows.Automation;
-using System.Windows.Forms;
-
-namespace TaskManagerOverlay {
-    internal static class Native {
-        [StructLayout(LayoutKind.Sequential)] internal struct Rect { public int L,T,R,B; public Rectangle Value { get { return Rectangle.FromLTRB(L,T,R,B); } } }
-        [StructLayout(LayoutKind.Sequential)] internal struct Point { public int X,Y; }
-        [StructLayout(LayoutKind.Sequential)] internal struct GuiInfo { public uint Size,Flags; public IntPtr Active,Focus,Capture,MenuOwner,MoveSize,Caret; public Rect CaretRect; }
-        [DllImport("user32.dll")] internal static extern bool GetGUIThreadInfo(uint thread, ref GuiInfo info);
-        internal static bool MenuOpen(IntPtr hwnd) {
-            uint pid;
-            uint thread = GetWindowThreadProcessId(hwnd, out pid);
-            GuiInfo info = new GuiInfo();
-            info.Size = (uint)Marshal.SizeOf(typeof(GuiInfo));
-            return thread != 0 && GetGUIThreadInfo(thread, ref info) && (info.Flags & 28) != 0;
-        }
-        internal delegate bool EnumProc(IntPtr hwnd, IntPtr data);
-        [DllImport("user32.dll")] internal static extern bool EnumWindows(EnumProc callback, IntPtr data);
-        internal delegate void WinEventProc(IntPtr hook, uint kind, IntPtr hwnd, int objectId,
-            int childId, uint threadId, uint time);
-        [DllImport("user32.dll")] internal static extern IntPtr SetWinEventHook(uint first, uint last,
-            IntPtr module, WinEventProc callback, uint process, uint thread, uint flags);
-        [DllImport("user32.dll")] internal static extern bool UnhookWinEvent(IntPtr hook);
-        [DllImport("user32.dll")] internal static extern bool IsChild(IntPtr parent, IntPtr child);
-        [DllImport("user32.dll")] internal static extern IntPtr GetWindow(IntPtr hwnd, uint command);
-        [DllImport("user32.dll", EntryPoint="GetWindowLongW")] internal static extern int GetWindowLong(IntPtr hwnd, int index);
-        [DllImport("user32.dll")] internal static extern bool SetWindowPos(IntPtr hwnd, IntPtr after,
-            int x, int y, int width, int height, uint flags);
-        [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
-        [DllImport("user32.dll")] internal static extern bool IsWindowVisible(IntPtr hwnd);
-        [DllImport("user32.dll")] internal static extern bool IsWindow(IntPtr hwnd);
-        [DllImport("user32.dll")] internal static extern bool IsIconic(IntPtr hwnd);
-        [DllImport("user32.dll")] internal static extern bool IsWindowEnabled(IntPtr hwnd);
-        [DllImport("user32.dll")] internal static extern IntPtr WindowFromPoint(Point point);
-        [DllImport("oleacc.dll")] internal static extern int AccessibleObjectFromPoint(Point point,
-            [MarshalAs(UnmanagedType.Interface)] out Accessibility.IAccessible accessible,
-            [MarshalAs(UnmanagedType.Struct)] out object child);
-        [DllImport("oleacc.dll")] internal static extern int AccessibleObjectFromWindow(IntPtr hwnd,
-            uint objectId, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out Accessibility.IAccessible accessible);
-        [DllImport("user32.dll")] internal static extern bool ScreenToClient(IntPtr hwnd, ref Point point);
-        [DllImport("user32.dll")] internal static extern IntPtr ChildWindowFromPointEx(IntPtr hwnd, Point point, uint flags);
-        [DllImport("user32.dll")] internal static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
-        [DllImport("user32.dll")] internal static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
-        [DllImport("user32.dll")] internal static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
-        [DllImport("user32.dll", CharSet=CharSet.Unicode)] internal static extern int GetClassName(IntPtr hwnd, StringBuilder name, int count);
-        [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
-        [DllImport("user32.dll")] internal static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr data);
-        [DllImport("user32.dll")] internal static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
-        [DllImport("user32.dll")] internal static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-        [DllImport("user32.dll")] internal static extern bool SetProcessDPIAware();
-        internal static void Dpi() { try { SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) { SetProcessDPIAware(); } }
-        internal static string Class(IntPtr hwnd) { StringBuilder s=new StringBuilder(128); GetClassName(hwnd,s,s.Capacity); return s.ToString(); }
-        internal static Rectangle Client(IntPtr hwnd) { Rect r; Point p=new Point(); if(!GetClientRect(hwnd,out r)||!ClientToScreen(hwnd,ref p))return Rectangle.Empty; return new Rectangle(p.X,p.Y,r.R-r.L,r.B-r.T); }
-    }
-    internal sealed class Arrow { internal Rectangle Bounds; internal bool Expanded; }
-    internal sealed class Chart { internal IntPtr Handle; internal Rectangle Bounds; internal string Key; }
-    internal sealed class Frame : IDisposable { internal Chart Chart; internal Bitmap Image; public void Dispose(){if(Image!=null){Image.Dispose();Image=null;}} }
-    internal sealed class Snapshot : IDisposable {
-        internal IntPtr Owner; internal Rectangle OwnerBounds; internal long Time;
-        internal int LayoutVersion; internal bool ChartPage;
-        internal List<Arrow> Arrows=new List<Arrow>(); internal List<Chart> Charts=new List<Chart>();
-        internal List<Frame> Frames;
-        public void Dispose(){if(Frames!=null){foreach(Frame f in Frames)f.Dispose();Frames=null;}}
-    }
-    internal static class Palette {
-        internal static bool Convert(byte[] pixels, int length, bool monochrome, int width) {
-            int light = 0, detail = 0, peak = 0;
-            for (int i = 0; i < length; i += 4) {
-                int b = pixels[i], g = pixels[i+1], r = pixels[i+2];
-                // Some thumbnails leave their one-pixel frame to the parent window.
-                // Preserve it with the overlay's transparency key, but reject gaps in the plot.
-                if (r == 255 && g == 0 && b == 255) {
-                    int column = (i / 4) % width;
-                    if (i < width * 4 || i >= length - width * 4 || column == 0 || column == width - 1) continue;
-                    return false;
-                }
-                int low = Math.Min(r, Math.Min(g, b));
-                int chroma = Math.Max(r, Math.Max(g, b)) - low;
-                if (low >= 185 && chroma <= 12) ++light;
-                if (chroma >= 16 || low <= 160) ++detail;
-                if (chroma > peak) peak = chroma;
-            }
-            // A neutral grid is enough for an idle chart. Reject a blank PrintWindow result.
-            if (detail < 4 || light * 5 < length / 4) return false;
-            for (int i = 0; i < length; i += 4) {
-                int b = pixels[i], g = pixels[i+1], r = pixels[i+2];
-                if (r == 255 && g == 0 && b == 255) { pixels[i+3] = 255; continue; }
-                int lum = (r + g + b) / 3;
-                int low = Math.Min(r, Math.Min(g, b));
-                int chroma = Math.Max(r, Math.Max(g, b)) - low;
-                if (monochrome) {
-                    int gray = chroma > 12 ? (chroma * 255 + peak / 2) / peak :
-                        (lum >= 185 ? 0 : Math.Min(48, Math.Max(0, (227-lum) * 48 / 177)));
-                    pixels[i] = pixels[i+1] = pixels[i+2] = (byte)gray;
-                } else {
-                    int baseTone = 15 + Math.Max(0, 205 - lum) * 40 / 205;
-                    if (chroma <= 3) {
-                        pixels[i] = pixels[i+1] = pixels[i+2] = (byte)baseTone;
-                    } else {
-                        baseTone += Math.Min(24, chroma / 4);
-                        int span = Math.Min(245 - baseTone, (3 * chroma + 1) / 2);
-                        pixels[i]   = (byte)(baseTone + ((b-low) * span + chroma/2) / chroma);
-                        pixels[i+1] = (byte)(baseTone + ((g-low) * span + chroma/2) / chroma);
-                        pixels[i+2] = (byte)(baseTone + ((r-low) * span + chroma/2) / chroma);
-                    }
-                }
-                pixels[i+3] = 255;
-            }
-            return true;
-        }
-        internal static Bitmap Capture(Chart chart, bool monochrome, ref byte[] buffer) {
-            int w=chart.Bounds.Width,h=chart.Bounds.Height;
-            if(w<24||h<16||w>4096||h>4096||(long)w*h>4000000)return null;
-            Bitmap image=new Bitmap(w,h,PixelFormat.Format32bppArgb);
-            try {
-                bool captured;
-                using(Graphics g=Graphics.FromImage(image)) {
-                    g.Clear(Color.Magenta);IntPtr dc=g.GetHdc();
-                    try{captured=Native.PrintWindow(chart.Handle,dc,1);}finally{g.ReleaseHdc(dc);}
-                }
-                if(!captured){image.Dispose();return null;}
-                BitmapData data=image.LockBits(new Rectangle(0,0,w,h),ImageLockMode.ReadWrite,PixelFormat.Format32bppArgb);
-                bool valid=false;
-                try{
-                    if (data.Stride == w * 4) {
-                        int length = w * h * 4;
-                        if (buffer == null || buffer.Length < length) buffer = new byte[length];
-                        Marshal.Copy(data.Scan0, buffer, 0, length);
-                        valid = Convert(buffer, length, monochrome, w);
-                        if (valid) Marshal.Copy(buffer, 0, data.Scan0, length);
-                    }
-                }finally{image.UnlockBits(data);}
-                if(!valid){image.Dispose();return null;}return image;
-            }catch{image.Dispose();return null;}
-        }
-    }
-    internal class Layer : Form {
-        internal Bitmap Picture; internal long PictureTime;
-        protected readonly IntPtr ownerWindow;
-        internal Layer(IntPtr owner) {
-            ownerWindow = owner;
-            AutoScaleMode=AutoScaleMode.None;FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;
-            StartPosition=FormStartPosition.Manual;BackColor=Color.Magenta;TransparencyKey=Color.Magenta;
-            SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw,true);
-        }
-        protected override bool ShowWithoutActivation { get {return true;} }
-        protected override CreateParams CreateParams {get {CreateParams p=base.CreateParams;p.Parent=ownerWindow;p.ExStyle|=0x00080000|0x00000020|0x08000000|0x00000080;return p;} }
-        protected override void WndProc(ref Message m) {if(m.Msg==0x0084){m.Result=new IntPtr(-1);return;}if(m.Msg==0x0021){m.Result=new IntPtr(3);return;}base.WndProc(ref m);}
-        internal void SetPicture(Bitmap image){Bitmap old=Picture;Picture=image;if(old!=null)old.Dispose();Invalidate();}
-        protected override void OnPaint(PaintEventArgs e){
-            if(Picture!=null)e.Graphics.DrawImageUnscaled(Picture,0,0);
-        }
-        protected override void Dispose(bool disposing){if(disposing&&Picture!=null){Picture.Dispose();Picture=null;}base.Dispose(disposing);}
-    }
-    internal sealed class ChevronStrip : Layer {
-        List<Arrow> rows;
-        Rectangle area;
-        internal ChevronStrip(IntPtr owner) : base(owner) {}
-        internal void Conceal() {
-            if (IsHandleCreated && Native.IsWindowVisible(Handle))
-                Native.SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x97); // Hide, no move/size/order/activation.
-        }
-        bool SameRows(List<Arrow> next) {
-            if (rows == null || rows.Count != next.Count) return false;
-            for (int i = 0; i < next.Count; ++i)
-                if (rows[i].Bounds != next[i].Bounds || rows[i].Expanded != next[i].Expanded) return false;
-            return true;
-        }
-        internal void Present(List<Arrow> next) {
-            if (next.Count == 0) { Conceal(); return; }
-            bool changed = !SameRows(next);
-            if (changed) {
-                rows = next;
-                area = rows[0].Bounds;
-                for (int i = 1; i < rows.Count; ++i) area = Rectangle.Union(area, rows[i].Bounds);
-            }
-            IntPtr window = Handle;
-            if (Native.IsWindowVisible(window) && !changed) return;
-            // Insert directly above the owner, including when another application has focus.
-            IntPtr previous = Native.GetWindow(ownerWindow, 3); // GW_HWNDPREV
-            uint flags = 0x0250; // SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW
-            if (previous == window) flags |= 0x0004; // SWP_NOZORDER
-            else if (previous != IntPtr.Zero && (Native.GetWindowLong(previous, -20) & 8) != 0 &&
-                     (Native.GetWindowLong(ownerWindow, -20) & 8) == 0)
-                previous = IntPtr.Zero; // Top of the owner's non-topmost band.
-            if (Native.SetWindowPos(window, previous, area.X, area.Y, area.Width, area.Height, flags)) {
-                Invalidate();
-                Update();
-            }
-        }
-        protected override void OnPaint(PaintEventArgs e) {
-            if (rows == null) return;
-            e.Graphics.SmoothingMode = SmoothingMode.None;
-            using (Pen pen = new Pen(Color.White)) {
-                foreach (Arrow arrow in rows) {
-                    Rectangle r = arrow.Bounds;
-                    float x = r.Left - area.Left + r.Width / 2f, y = r.Top - area.Top + r.Height / 2f;
-                    float d = Math.Max(2, Math.Min(r.Width, r.Height) * 0.19f);
-                    pen.Width = r.Height >= 40 ? 2f : 1.5f;
-                    if (arrow.Expanded) {
-                        e.Graphics.DrawLine(pen, x-d, y-d/2, x, y+d/2);
-                        e.Graphics.DrawLine(pen, x, y+d/2, x+d, y-d/2);
-                    } else {
-                        e.Graphics.DrawLine(pen, x-d/2, y-d, x+d/2, y);
-                        e.Graphics.DrawLine(pen, x+d/2, y, x-d/2, y+d);
-                    }
-                }
-            }
-        }
-    }
-    internal sealed class Controller : ApplicationContext {
-        readonly object gate=new object(); Snapshot pending; volatile bool stop;
-        readonly bool graphs, arrows, monochrome;
-        readonly Thread worker; readonly System.Windows.Forms.Timer timer;
-        readonly Dictionary<string,Layer> layers=new Dictionary<string,Layer>();
-        readonly AutoResetEvent wake = new AutoResetEvent(false);
-        readonly WindowsFormsSynchronizationContext ui = new WindowsFormsSynchronizationContext();
-        readonly List<IntPtr> eventHooks = new List<IntPtr>();
-        readonly Native.WinEventProc onWindowEvent;
-        ChevronStrip strip;
-        bool posted;
-        int layoutVersion;
-        Snapshot current; IntPtr owner; long lastCapture; bool showing;
-        internal Controller(bool showChevrons, bool showGraphs, bool monochromeGraphs){
-            arrows=showChevrons;graphs=showGraphs;monochrome=monochromeGraphs;
-            onWindowEvent = WindowEvent; // Keep the delegate rooted for each native registration.
-            if (arrows) {
-                Watch(0x0003, 0x0003); // Foreground
-                Watch(0x000B, 0x000B); // Move/size end
-                Watch(0x0013, 0x0013); // Scroll end
-                Watch(0x0017, 0x0017); // Minimize end
-                Watch(0x8001, 0x8004); // Destroy, show, hide and reorder
-                Watch(0x800A, 0x800B); // State and location changes
-                Watch(0x8015, 0x8015); // Client content scrolled
-            }
-            timer=new System.Windows.Forms.Timer{Interval=100};timer.Tick+=Tick;timer.Start();
-            worker=new Thread(ScanLoop){IsBackground=true,Name="Task Manager UI Automation"};worker.SetApartmentState(ApartmentState.MTA);worker.Start();
-        }
-        static long Now {get{return Stopwatch.GetTimestamp()*1000/Stopwatch.Frequency;}}
-        void Watch(uint first, uint last) {
-            IntPtr hook = Native.SetWinEventHook(first, last, IntPtr.Zero, onWindowEvent,
-                (uint)Program.TargetPid, 0, 0); // WINEVENT_OUTOFCONTEXT, Task Manager only.
-            if (hook != IntPtr.Zero) eventHooks.Add(hook);
-        }
-        void WindowEvent(IntPtr hook, uint kind, IntPtr hwnd, int objectId,
-                         int childId, uint threadId, uint eventTime) {
-            if (stop || hwnd == IntPtr.Zero) return;
-            IntPtr main = current == null ? IntPtr.Zero : current.Owner;
-            if (kind == 0x8001 && hwnd == main && objectId == 0 && childId == 0) {
-                HideAll();
-                wake.Set();
-                return;
-            }
-            if (main != IntPtr.Zero && Native.IsWindow(main) && hwnd != main && !Native.IsChild(main, hwnd)) return;
-            if (current != null && current.ChartPage && kind >= 0x800A) return;
-            if (kind >= 0x8000 && objectId != 0 && objectId != -4 && objectId != -5 && objectId != -6)
-                return;
-            bool geometryChanged = (kind >= 0x8001 && kind <= 0x8004) || kind == 0x0013 ||
-                kind == 0x8015 || (kind == 0x800B && (hwnd == main || childId != 0));
-            if (geometryChanged) {
-                Interlocked.Increment(ref layoutVersion);
-                if (strip != null) strip.Conceal();
-            }
-            wake.Set();
-        }
-        void Deliver(object unused) {
-            lock (gate) { posted = false; if (stop || pending == null) return; }
-            Tick(null, EventArgs.Empty);
-        }
-        static Rectangle Box(System.Windows.Rect r){
-            if(r.IsEmpty||double.IsInfinity(r.X)||double.IsInfinity(r.Y)||double.IsNaN(r.X)||double.IsNaN(r.Y)||r.Width<=0||r.Height<=0||r.Width>30000||r.Height>30000)return Rectangle.Empty;
-            return Rectangle.FromLTRB((int)Math.Round(r.Left),(int)Math.Round(r.Top),(int)Math.Round(r.Right),(int)Math.Round(r.Bottom));
-        }
-        static bool IsTaskManager(IntPtr h) {
-            uint pid;
-            return h != IntPtr.Zero && Native.GetWindowThreadProcessId(h, out pid) != 0 &&
-                pid == (uint)Program.TargetPid && Native.Class(h) == "TaskManagerWindow";
-        }
-        static IntPtr FindOwner() {
-            IntPtr found = Native.GetForegroundWindow();
-            if (IsTaskManager(found)) return found;
-            found = IntPtr.Zero;
-            Native.EnumWindows(delegate(IntPtr window, IntPtr unused) {
-                if (!IsTaskManager(window) || !Native.IsWindowVisible(window)) return true;
-                found = window;
-                return Native.IsIconic(window);
-            }, IntPtr.Zero);
-            return found;
-        }
-        void ScanLoop(){
-            Native.Dpi();
-            byte[] captureBuffer = null;
-            IntPtr h = IntPtr.Zero;
-            try {
-                while (!stop) {
-                    Snapshot next=new Snapshot();
-                    long started = Now;
-                    next.LayoutVersion = Volatile.Read(ref layoutVersion);
-                    try{
-                        if (!IsTaskManager(h) || !Native.IsWindowVisible(h)) h = FindOwner();
-                        Native.Rect window;
-                        if (h != IntPtr.Zero && Native.IsWindowVisible(h) && !Native.IsIconic(h) &&
-                            Native.GetWindowRect(h, out window)) {
-                            next.Owner=h;next.OwnerBounds=window.Value;Rectangle client=Native.Client(h);
-                            bool chartPage = false;
-                            Native.EnumChildWindows(h, delegate(IntPtr child, IntPtr unused) {
-                                if (!Native.IsWindowVisible(child) || Native.Class(child) != "CvChartWindow") return true;
-                                Rectangle bounds = Native.Client(child);
-                                if (bounds.Width <= 0 || bounds.Height <= 0 || !client.Contains(bounds)) return true;
-                                chartPage = true;
-                                if (!graphs) return false;
-                                next.Charts.Add(new Chart { Handle=child, Bounds=bounds, Key="g:"+child.ToInt64() });
-                                return true;
-                            }, IntPtr.Zero);
-                            next.ChartPage = chartPage;
-                            if (arrows && !chartPage && Native.IsWindowEnabled(h) && !Native.MenuOpen(h))
-                                ReadArrows(h, client, next.Arrows);
-                            if (next.Charts.Count != 0 && (lastCapture == 0 || Now - lastCapture >= 1000)) {
-                                lastCapture = Now;
-                                next.Frames = new List<Frame>();
-                                foreach (Chart chart in next.Charts) {
-                                    if (stop || Native.IsIconic(h)) break;
-                                    Bitmap image = Palette.Capture(chart, monochrome, ref captureBuffer);
-                                    next.Frames.Add(new Frame { Chart=chart, Image=image });
-                                }
-                            }
-                        }
-                    }catch {next.Dispose();next=new Snapshot();}
-                    if (next.Charts.Count == 0) { captureBuffer = null; lastCapture = 0; }
-                    next.Time=Now;
-                    int idle = next.ChartPage ? (Native.GetForegroundWindow() == h ? 500 : 1000) :
-                        (next.Owner == IntPtr.Zero ? 300 : 750);
-                    bool post;
-                    lock(gate){
-                        if(stop){next.Dispose();return;}
-                        if(pending!=null)pending.Dispose();
-                        pending=next;
-                        post = !next.ChartPage && !posted;
-                        if (post) posted = true;
-                    }
-                    if (post) {
-                        try { ui.Post(Deliver, null); }
-                        catch (InvalidOperationException) {
-                            lock (gate) { posted = false; if (stop) return; }
-                        }
-                    }
-                    if (wake.WaitOne(idle)) {
-                        // Coalesce bursts from one expand/scroll operation.
-                        long delay = started + 90 - Now;
-                        if (delay > 0) Thread.Sleep((int)delay);
-                    }
-                }
-            } finally {
-                lock (gate) { wake.Dispose(); }
-            }
-        }
-        static readonly Condition Selector = new OrCondition(
-            new PropertyCondition(AutomationElement.ClassNameProperty, "TmViewItemSelector"),
-            new PropertyCondition(AutomationElement.AutomationIdProperty, "TmViewItemSelector"));
-        static readonly Condition ProcessRow = new OrCondition(
-            new PropertyCondition(AutomationElement.ClassNameProperty, "TmViewRow"),
-            new PropertyCondition(AutomationElement.AutomationIdProperty, "TmViewRow"));
-        static readonly Condition RowTypes = new OrCondition(
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataItem),
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TreeItem));
-        static readonly Condition Candidates = new OrCondition(Selector, ProcessRow, RowTypes,
-            new PropertyCondition(AutomationElement.ClassNameProperty, "TmViewItem"),
-            new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom),
-                new PropertyCondition(AutomationElement.IsExpandCollapsePatternAvailableProperty, true)));
-
-        static bool Expansion(AutomationElement item, out bool expanded) {
-            expanded = false;
-            object pattern;
-            if (item == null || !item.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pattern))
-                return false;
-            ExpandCollapseState state = ((ExpandCollapsePattern)pattern).Current.ExpandCollapseState;
-            expanded = state == ExpandCollapseState.Expanded;
-            return expanded || state == ExpandCollapseState.Collapsed;
-        }
-
-        static bool HasGroupCount(string name) {
-            if (String.IsNullOrEmpty(name)) return false;
-            for (int i = 0; i + 2 < name.Length; ++i) {
-                if (name[i] != '(' || !Char.IsDigit(name[i + 1])) continue;
-                int end = i + 2;
-                while (end < name.Length && Char.IsDigit(name[end])) ++end;
-                if (end < name.Length && name[end] == ')') return true;
-            }
-            return false;
-        }
-
-        static bool LegacyExpansion(IntPtr owner, Rectangle row, out bool expanded) {
-            expanded = false;
-            // Ask the accessible object under the process name for its real state.
-            // A name ending in a count is only a reason to probe, never proof of a group.
-            Native.Point point = new Native.Point {
-                X = row.Left + Math.Min(row.Width / 2, row.Height * 2),
-                Y = row.Top + row.Height / 2
-            };
-            uint pid;
-            IntPtr hit = Native.WindowFromPoint(point);
-            Accessibility.IAccessible node;
-            object child;
-            if (hit != IntPtr.Zero && Native.GetWindowThreadProcessId(hit, out pid) != 0 &&
-                pid == (uint)Program.TargetPid && (hit == owner || Native.IsChild(owner, hit))) {
-                if (Native.AccessibleObjectFromPoint(point, out node, out child) < 0 || node == null) return false;
-            } else {
-                // Query the Task Manager client itself when another window covers the name cell.
-                IntPtr host = owner;
-                for (int i = 0; i < 12; ++i) {
-                    Native.Point local = point;
-                    if (!Native.ScreenToClient(host, ref local)) return false;
-                    IntPtr next = Native.ChildWindowFromPointEx(host, local, 7);
-                    if (next == IntPtr.Zero || next == host) break;
-                    host = next;
-                }
-                if (Native.GetWindowThreadProcessId(host, out pid) == 0 || pid != (uint)Program.TargetPid)
-                    return false;
-                Guid iid = typeof(Accessibility.IAccessible).GUID;
-                if (Native.AccessibleObjectFromWindow(host, 0xFFFFFFFCu, ref iid, out node) < 0 || node == null)
-                    return false;
-                child = 0;
-                for (int i = 0; i < 8; ++i) {
-                    object found = node.accHitTest(point.X, point.Y);
-                    if (found is int) { child = found; break; }
-                    Accessibility.IAccessible inner = found as Accessibility.IAccessible;
-                    if (inner == null || Object.ReferenceEquals(inner, node)) break;
-                    node = inner;
-                }
-            }
-            for (int depth = 0; node != null && depth < 4; ++depth) {
-                object stateValue = node.get_accState(child);
-                if (stateValue is int) {
-                    AccessibleStates flags = (AccessibleStates)(int)stateValue;
-                    AccessibleStates direction = flags & (AccessibleStates.Expanded | AccessibleStates.Collapsed);
-                    if (direction == AccessibleStates.Expanded || direction == AccessibleStates.Collapsed) {
-                        int x, y, w, h;
-                        node.accLocation(out x, out y, out w, out h, child);
-                        if (w > 0 && h > 0 && Math.Abs(y - row.Top) <= row.Height / 2 &&
-                            Math.Abs(h - row.Height) <= row.Height / 2) {
-                            expanded = direction == AccessibleStates.Expanded;
-                            return true;
-                        }
-                    }
-                }
-                // A simple MSAA child has its parent and siblings on the same COM object.
-                if (child is int && (int)child != 0) child = 0;
-                else { node = node.accParent as Accessibility.IAccessible; child = 0; }
-            }
-            return false;
-        }
-
-        static Rectangle Gutter(Rectangle item, Rectangle row, Rectangle client) {
-            if (row.Width < 20 || row.Height < 10 || row.Height > 120) return Rectangle.Empty;
-            int width = row.Left - item.Left;
-            bool separate = !item.IsEmpty && width >= 6 && width <= Math.Min(96, row.Height * 2);
-            int left = separate ? item.Left : row.Left;
-            if (!separate) width = Math.Max(10, Math.Min(48, row.Height * 2 / 3));
-            Rectangle gutter = new Rectangle(left, row.Top, width, row.Height);
-            return client.Contains(gutter) ? gutter : Rectangle.Empty;
-        }
-
-        sealed class RowInfo {
-            internal AutomationElement Element;
-            internal Rectangle Bounds;
-            internal bool Selector, Header, Counted;
-            internal ExpandCollapseState? State;
-        }
-
-        static RowInfo AtTop(Dictionary<int,RowInfo> rows, Rectangle bounds) {
-            for (int d = 0; d <= 3; ++d) {
-                RowInfo found;
-                if ((rows.TryGetValue(bounds.Top + d, out found) ||
-                     rows.TryGetValue(bounds.Top - d, out found)) &&
-                    found.Bounds.Left < bounds.Right && bounds.Left < found.Bounds.Right) return found;
-            }
-            return null;
-        }
-
-        static List<RowInfo> ReadRowInfo(IntPtr hwnd) {
-            CacheRequest request = new CacheRequest();
-            request.Add(AutomationElement.IsOffscreenProperty);
-            request.Add(AutomationElement.ClassNameProperty);
-            request.Add(AutomationElement.AutomationIdProperty);
-            request.Add(AutomationElement.BoundingRectangleProperty);
-            request.Add(AutomationElement.NameProperty);
-            request.Add(ExpandCollapsePattern.ExpandCollapseStateProperty);
-            AutomationElement root = AutomationElement.FromHandle(hwnd);
-            AutomationElementCollection items;
-            using (request.Activate()) { items = root.FindAll(TreeScope.Descendants, Candidates); }
-            List<RowInfo> rows = new List<RowInfo>();
-            foreach (AutomationElement item in items) {
-                AutomationElement.AutomationElementInformation info = item.Cached;
-                if (info.IsOffscreen) continue;
-                Rectangle bounds = Box(info.BoundingRectangle);
-                if (bounds.Width < 20 || bounds.Height < 10) continue;
-                object value = item.GetCachedPropertyValue(ExpandCollapsePattern.ExpandCollapseStateProperty, true);
-                if (value is int) value = (ExpandCollapseState)(int)value;
-                rows.Add(new RowInfo {
-                    Element=item, Bounds=bounds, Counted=HasGroupCount(info.Name),
-                    Selector=info.ClassName == "TmViewItemSelector" || info.AutomationId == "TmViewItemSelector" ||
-                             info.ClassName == "TmViewItem",
-                    Header=info.ClassName == "TmViewRow" || info.AutomationId == "TmViewRow",
-                    State=value is ExpandCollapseState ? (ExpandCollapseState?)value : null
-                });
-            }
-            return rows;
-        }
-
-        static void ReadArrows(IntPtr hwnd, Rectangle client, List<Arrow> output) {
-            List<RowInfo> rows = ReadRowInfo(hwnd);
-            Dictionary<int,RowInfo> headers = new Dictionary<int,RowInfo>();
-            Dictionary<int,RowInfo> selectors = new Dictionary<int,RowInfo>();
-            foreach (RowInfo row in rows) {
-                RowInfo previous;
-                if (row.Selector) {
-                    if (!selectors.TryGetValue(row.Bounds.Top, out previous) || (row.Counted && !previous.Counted))
-                        selectors[row.Bounds.Top] = row;
-                } else if (row.Bounds.Height <= 120 &&
-                    (!headers.TryGetValue(row.Bounds.Top, out previous) ||
-                     (row.Header && !previous.Header) || (row.Header == previous.Header && row.Counted && !previous.Counted))) {
-                    headers[row.Bounds.Top] = row;
-                }
-            }
-
-            HashSet<int> seen = new HashSet<int>();
-            foreach (RowInfo candidate in rows) {
-                if (output.Count >= 128) break;
-                bool ownGroupState = candidate.State == ExpandCollapseState.Expanded ||
-                                     candidate.State == ExpandCollapseState.Collapsed;
-                if (!candidate.Counted && !(candidate.Selector && ownGroupState)) continue;
-                RowInfo selector = candidate.Selector ? candidate : AtTop(selectors, candidate.Bounds);
-                RowInfo header = candidate.Selector ? AtTop(headers, candidate.Bounds) : candidate;
-                bool counted = candidate.Counted || (header != null && header.Counted);
-                // A provider can omit the count from its accessible name. In that case
-                // require a separate header gutter and confirm the header with MSAA below.
-                if (!counted && (header == null || header.Bounds.Left - candidate.Bounds.Left < 6 ||
-                    header.State == ExpandCollapseState.LeafNode)) continue;
-                Rectangle detail = header == null ? candidate.Bounds : header.Bounds;
-                if (header == null && candidate.State == ExpandCollapseState.Expanded) {
-                    // Some providers expose the group's whole subtree as one bounding box.
-                    // End its header at the first child, even for a two-row group.
-                    int bottom = detail.Bottom;
-                    foreach (RowInfo row in rows) {
-                        if (row.Bounds.Top >= detail.Top + 10 && row.Bounds.Top < bottom &&
-                            row.Bounds.Left >= detail.Left && row.Bounds.Left < detail.Right)
-                            bottom = row.Bounds.Top;
-                    }
-                    detail.Height = bottom - detail.Top;
-                }
-                Rectangle gutter = Gutter(selector == null ? detail : selector.Bounds, detail, client);
-                if (gutter.IsEmpty) continue;
-                int center = gutter.Top + gutter.Height / 2;
-                if (seen.Contains(center)) continue;
-
-                ExpandCollapseState? state = selector == null ? null : selector.State;
-                if (state != ExpandCollapseState.Collapsed && state != ExpandCollapseState.Expanded)
-                    state = header == null ? candidate.State : header.State;
-                bool expanded = state == ExpandCollapseState.Expanded;
-                if (!counted || (!expanded && state != ExpandCollapseState.Collapsed)) {
-                    try {
-                        if ((!counted || !Expansion(candidate.Element, out expanded)) &&
-                            !LegacyExpansion(hwnd, detail, out expanded)) continue;
-                    } catch (ElementNotAvailableException) { continue; }
-                      catch (COMException) { continue; }
-                      catch (InvalidOperationException) { continue; }
-                      catch (NotSupportedException) { continue; }
-                      catch (ArgumentException) { continue; }
-                }
-                seen.Add(center);
-                output.Add(new Arrow { Bounds=gutter, Expanded=expanded });
-            }
-        }
-        void ClearLayers(){
-            if (strip != null) { strip.Dispose(); strip = null; }
-            foreach (Layer l in layers.Values) l.Dispose();
-            layers.Clear();
-            owner = IntPtr.Zero;
-        }
-        void HideAll(){
-            if (strip != null) strip.Conceal();
-            foreach (Layer l in layers.Values) l.Hide();
-        }
-        Layer Get(string key){Layer l;if(!layers.TryGetValue(key,out l)){l=new Layer(owner);layers.Add(key,l);}return l;}
-        void ApplySnapshot(){
-            if(owner!=current.Owner){ClearLayers();owner=current.Owner;}
-            if (current.Arrows.Count != 0 && current.LayoutVersion == Volatile.Read(ref layoutVersion)) {
-                if (strip == null) strip = new ChevronStrip(owner);
-                strip.Present(current.Arrows);
-            } else if (strip != null) strip.Conceal();
-            HashSet<string> used=new HashSet<string>();
-            foreach (Chart chart in current.Charts) used.Add(chart.Key);
-            if (current.Frames != null) {
-                foreach (Frame frame in current.Frames) {
-                    Layer layer;
-                    if (frame.Image == null) {
-                        if (layers.TryGetValue(frame.Chart.Key, out layer) && layer.Picture != null) {
-                            layer.Hide();
-                            layer.SetPicture(null);
-                        }
-                        continue;
-                    }
-                    layer = Get(frame.Chart.Key);
-                    if (layer.Bounds != frame.Chart.Bounds) layer.Bounds = frame.Chart.Bounds;
-                    // The first thumbnail may have been captured several charts before the last.
-                    // Start the display watchdog when the complete batch becomes available.
-                    layer.PictureTime = current.Time;
-                    layer.SetPicture(frame.Image);
-                    frame.Image = null; // Layer owns the bitmap until replacement or removal.
-                }
-                current.Frames = null;
-            }
-            List<string> remove=new List<string>();foreach(string key in layers.Keys)if(!used.Contains(key))remove.Add(key);
-            foreach(string key in remove){layers[key].Dispose();layers.Remove(key);}
-        }
-        void Tick(object sender, EventArgs e) {
-            Snapshot next;
-            lock (gate) { next = pending; pending = null; }
-            if (next != null) {
-                if (current != null) current.Dispose();
-                current = next;
-            }
-            long now = Now;
-            IntPtr active = Native.GetForegroundWindow();
-            uint activePid;
-            Native.Rect rect;
-            if (current == null || current.Owner == IntPtr.Zero ||
-                now - current.Time > (current.Charts.Count == 0 ? 1500 : 5000) ||
-                (active != current.Owner && Native.GetWindowThreadProcessId(active, out activePid) != 0 &&
-                 activePid == (uint)Program.TargetPid) ||
-                !Native.IsWindowVisible(current.Owner) || Native.IsIconic(current.Owner) ||
-                !Native.IsWindowEnabled(current.Owner) || Native.MenuOpen(current.Owner) ||
-                !Native.GetWindowRect(current.Owner, out rect) || rect.Value != current.OwnerBounds) {
-                if (showing) HideAll();
-                showing = false;
-                if (current != null && current.Owner == IntPtr.Zero && owner != IntPtr.Zero) ClearLayers();
-                return;
-            }
-            bool foreground = active == current.Owner;
-            if (next != null || !showing) { ApplySnapshot(); showing = true; }
-            foreach (Chart chart in current.Charts) {
-                Layer layer;
-                if (!layers.TryGetValue(chart.Key, out layer)) continue;
-                bool visible = layer.Picture != null && now - layer.PictureTime < 5000 &&
-                    layer.Bounds == chart.Bounds && Native.IsWindowVisible(chart.Handle) &&
-                    Native.Client(chart.Handle) == chart.Bounds;
-                // A visible owned window follows Task Manager in Z order on Alt-Tab.
-                // Showing a new popup while another application is active could raise it.
-                if (layer.Visible && !visible) layer.Hide();
-                else if (!layer.Visible && visible && foreground) layer.Show();
-            }
-        }
-        protected override void ExitThreadCore(){
-            if (stop) return;
-            foreach (IntPtr hook in eventHooks) Native.UnhookWinEvent(hook);
-            eventHooks.Clear();
-            lock (gate) {
-                stop = true;
-                wake.Set();
-                if (pending != null) { pending.Dispose(); pending = null; }
-            }
-            timer.Stop();
-            timer.Dispose();
-            ClearLayers();
-            if(current!=null){current.Dispose();current=null;}
-            ui.Dispose();
-            base.ExitThreadCore();
-        }
-    }
-    public static class Program {
-        internal static int TargetPid;
-        public static void Run(int targetPid, bool showChevrons, bool showGraphs, bool monochromeGraphs){
-            TargetPid=targetPid;
-            if(Thread.CurrentThread.GetApartmentState()!=ApartmentState.STA)throw new InvalidOperationException("Start Windows PowerShell with -STA.");
-            if(IntPtr.Size!=8)throw new InvalidOperationException("Use 64-bit Windows PowerShell.");
-            using (Mutex instance = new Mutex(false, "Local\\TaskManagerDarkOverlay-Windhawk-" + targetPid)) {
-                bool acquired;
-                try { acquired = instance.WaitOne(2000); }
-                catch (AbandonedMutexException) { acquired = true; }
-                if (!acquired) return;
-                try { Native.Dpi(); Application.EnableVisualStyles(); Application.Run(new Controller(showChevrons,showGraphs,monochromeGraphs)); }
-                finally { instance.ReleaseMutex(); }
-            }
-        }
-    }
-}
-)WHOVERLAY";
-
-static SRWLOCK g_overlayWorkerLock = SRWLOCK_INIT;
-static HANDLE g_overlayJob = NULL;
-static HANDLE g_overlaySourceFile = INVALID_HANDLE_VALUE;
-
-void StopOverlayWorkerLocked() {
-    if (g_overlayJob) {
-        // The helper belongs to this kill-on-close job. Its exit is independent of Task Manager's UI.
-        CloseHandle(g_overlayJob);
-        g_overlayJob = NULL;
-    }
-    if (g_overlaySourceFile != INVALID_HANDLE_VALUE) {
-        CloseHandle(g_overlaySourceFile);
-        g_overlaySourceFile = INVALID_HANDLE_VALUE;
-    }
-}
-
-std::wstring OverlayPowerShellLiteral(const std::wstring &value) {
-    std::wstring result = L"'";
-    for (wchar_t c : value) {
-        result += c;
-        if (c == L'\'') result += L'\'';
-    }
-    result += L"'";
-    return result;
-}
-
-bool StartOverlayWorkerLocked() {
-    bool chevrons = g_drawChevrons.load(std::memory_order_relaxed);
-    GraphStyle style = g_graphStyle.load(std::memory_order_relaxed);
-    bool graphs = style != GraphStyle::Off;
-    if (!chevrons && !graphs) return true;
-    bool monochrome = style == GraphStyle::Monochrome;
-
-    wchar_t directory[MAX_PATH];
-    DWORD length = GetTempPathW(MAX_PATH, directory);
-    if (!length || length >= MAX_PATH) return false;
-    GUID guid;
-    if (FAILED(CoCreateGuid(&guid))) return false;
-    wchar_t uniqueName[40];
-    if (!StringFromGUID2(guid, uniqueName, 40)) return false;
-    std::wstring sourcePath = std::wstring(directory) + L"Windhawk-TaskMgr-" + uniqueName + L".cs";
-    g_overlaySourceFile = CreateFileW(sourcePath.c_str(), GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_NEW,
-        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
-    if (g_overlaySourceFile == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    DWORD sourceSize = static_cast<DWORD>(sizeof(kOverlayWorkerSource) - 1);
-    if (!WriteFile(g_overlaySourceFile, kOverlayWorkerSource, sourceSize, &written, NULL) || written != sourceSize) return false;
-    if (!FlushFileBuffers(g_overlaySourceFile)) return false;
-
-    wchar_t systemPath[MAX_PATH];
-    UINT systemLength = GetSystemDirectoryW(systemPath, MAX_PATH);
-    if (!systemLength || systemLength >= MAX_PATH) return false;
-    std::wstring executable = std::wstring(systemPath) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
-    std::wstring command =
-        L"$ErrorActionPreference='Stop';"
-        L"Add-Type -AssemblyName System.Windows.Forms,System.Drawing,UIAutomationClient,UIAutomationTypes,WindowsBase,Accessibility;"
-        L"$f=[IO.File]::Open(" + OverlayPowerShellLiteral(sourcePath) +
-        L",[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete));"
-        L"try{$r=[IO.StreamReader]::new($f,[Text.Encoding]::UTF8);try{$s=$r.ReadToEnd()}finally{$r.Dispose()}}finally{$f.Dispose()};"
-        L"$refs=@([System.Windows.Forms.Form].Assembly.Location,[System.Drawing.Bitmap].Assembly.Location,[Accessibility.IAccessible].Assembly.Location,"
-        L"[System.Windows.Automation.AutomationElement].Assembly.Location,[System.Windows.Automation.ExpandCollapseState].Assembly.Location,"
-        L"[System.Windows.Rect].Assembly.Location,[System.Uri].Assembly.Location,[System.Linq.Enumerable].Assembly.Location)|Select-Object -Unique;"
-        L"Add-Type -TypeDefinition $s -Language CSharp -ReferencedAssemblies $refs;"
-        L"[TaskManagerOverlay.Program]::Run(" + std::to_wstring(GetCurrentProcessId()) +
-        (chevrons ? L",$true" : L",$false") + (graphs ? L",$true" : L",$false") +
-        (monochrome ? L",$true)" : L",$false)");
-    DWORD encodedLength = 0;
-    DWORD commandBytes = static_cast<DWORD>(command.size() * sizeof(wchar_t));
-    if (!CryptBinaryToStringW(reinterpret_cast<const BYTE *>(command.data()), commandBytes,
-        CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, NULL, &encodedLength)) return false;
-    std::vector<wchar_t> encoded(encodedLength);
-    if (!CryptBinaryToStringW(reinterpret_cast<const BYTE *>(command.data()), commandBytes,
-        CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, encoded.data(), &encodedLength)) return false;
-    std::wstring arguments = L"\"" + executable +
-        L"\" -NoLogo -NoProfile -NonInteractive -STA -WindowStyle Hidden -EncodedCommand " + encoded.data();
-    if (arguments.size() >= 32767) return false;
-    std::vector<wchar_t> mutableArguments(arguments.begin(), arguments.end());
-    mutableArguments.push_back(L'\0');
-
-    g_overlayJob = CreateJobObjectW(NULL, NULL);
-    if (!g_overlayJob) return false;
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if (!SetInformationJobObject(g_overlayJob, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return false;
-    STARTUPINFOW startup = {};
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESHOWWINDOW;
-    startup.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION process = {};
-    if (!CreateProcessW(executable.c_str(), mutableArguments.data(), NULL, NULL, FALSE,
-        CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, systemPath, &startup, &process)) return false;
-    if (!AssignProcessToJobObject(g_overlayJob, process.hProcess)) {
-        DWORD error = GetLastError();
-        TerminateProcess(process.hProcess, error ? error : 1);
-        CloseHandle(process.hProcess);
-        CloseHandle(process.hThread);
-        SetLastError(error);
-        return false;
-    }
-    if (ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
-        DWORD error = GetLastError();
-        CloseHandle(process.hProcess);
-        CloseHandle(process.hThread);
-        SetLastError(error);
-        return false;
-    }
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    Wh_Log(L"Overlay worker started for Task Manager PID %lu", GetCurrentProcessId());
-    return true;
-}
-
-void RestartOverlayWorker() {
-    AcquireSRWLockExclusive(&g_overlayWorkerLock);
-    StopOverlayWorkerLocked();
-    if (!StartOverlayWorkerLocked()) {
-        DWORD error = GetLastError();
-        StopOverlayWorkerLocked();
-        Wh_Log(L"Could not start the overlay worker (error %lu); base dark mode remains active", error);
-    }
-    ReleaseSRWLockExclusive(&g_overlayWorkerLock);
-}
-
-void Wh_ModAfterInit() {
-    RestartOverlayWorker();
-}
 
 void Wh_ModSettingsChanged() {
+    g_hangReports = Wh_GetIntSetting(L"hangReports") != 0;
     bool chevrons = Wh_GetIntSetting(L"chevrons") != 0;
     GraphStyle style = ReadGraphStyle();
     bool changed = g_graphStyle.exchange(style, std::memory_order_relaxed) != style;
     if (g_drawChevrons.exchange(chevrons, std::memory_order_relaxed) != chevrons || changed) {
         EnumWindows(EnumWindowsProc, 0);
-        RestartOverlayWorker();
     }
-}
-
-void Wh_ModBeforeUninit() {
-    AcquireSRWLockExclusive(&g_overlayWorkerLock);
-    StopOverlayWorkerLocked();
-    ReleaseSRWLockExclusive(&g_overlayWorkerLock);
-}
-
-void Wh_ModUninit() {
-    AcquireSRWLockExclusive(&g_overlayWorkerLock);
-    StopOverlayWorkerLocked();
-    ReleaseSRWLockExclusive(&g_overlayWorkerLock);
 }
